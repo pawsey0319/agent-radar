@@ -32,7 +32,7 @@
 | DuMate (t12) | 只读结构化日志，`dumate://session/<ref>` 候选；派发/批准待证据 | 并发子任务归根，孤儿不入列；测精确跳转或显式降级 |
 | DSH (t13，可选) | 平级接入；交换通道候选；宿主既有能力不承诺可从独立 App 调用 | 有/无 DSH 两种场景；前者验证既有提醒、调用边界及去重，后者其余五源不受影响 |
 
-证据：[`constants.js`](<../../packages/agent-radar/src/constants.js#L16-L17>)、[`index.js` 独立装配](<../../packages/agent-radar/src/index.js#L76-L108>)、[宿主注册及只读通道](<../../plugins/dsh-task-radar/index.js#L2302-L3378>)、[精确恢复与根会话历史约束](<../PRD.md#L230-L234>)。
+证据：`constants.js`、`index.js` 独立装配、宿主注册及只读通道、精确恢复与根会话历史约束。
 
 ## 3. 接入与会话契约
 
