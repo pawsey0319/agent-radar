@@ -99,17 +99,22 @@ struct StandaloneRadarNotice: Decodable, Equatable {
 struct StandaloneRadarDisplayState {
     private(set) var feed: StandaloneRadarFeed?
     private(set) var connected = false
+    /// Worker answered but no source is authorized yet: reachable, not broken.
+    private(set) var idle = false
     private(set) var notices: [StandaloneRadarNotice] = []
     private var seenNoticeIDs: Set<String> = []
     private var noticeIDOrder: [String] = []
 
     var summary: String {
-        guard connected, let feed else { return feed == nil ? "状态暂不可用" : "已断开 · 状态已过期" }
+        guard connected, let feed else {
+            if idle { return "未接入来源" }
+            return feed == nil ? "状态暂不可用" : "已断开 · 状态已过期"
+        }
         return feed.summary
     }
 
     var petCaption: String {
-        guard connected, let counts = feed?.counts else { return feed == nil ? "未连接" : "已断开" }
+        guard connected, let counts = feed?.counts else { return idle ? "未接入" : (feed == nil ? "未连接" : "已断开") }
         if (counts.approvals ?? 0) > 0 || (counts.questions ?? 0) > 0 { return "等你处理" }
         if (counts.failed ?? 0) > 0 { return "有失败" }
         if counts.running > 0 { return "进行中" }
@@ -119,17 +124,27 @@ struct StandaloneRadarDisplayState {
 
     @discardableResult mutating func receiveFeed(_ data: Data) -> Bool {
         guard let snapshot = try? JSONDecoder().decode(StandaloneRadarFeed.self, from: data), snapshot.ok else {
-            let changed = connected
+            let changed = connected || !idle
             setDisconnected()
             return changed
         }
-        let changed = feed != snapshot || !connected
+        let changed = feed != snapshot || !connected || idle
         feed = snapshot
         connected = true
+        idle = false
         return changed
     }
 
-    mutating func setDisconnected() { connected = false }
+    /// No source authorized yet. The worker is healthy, so this is not an outage.
+    @discardableResult mutating func setIdle() -> Bool {
+        let changed = connected || feed != nil || !idle
+        connected = false
+        feed = nil
+        idle = true
+        return changed
+    }
+
+    mutating func setDisconnected() { connected = false; idle = false }
 
     // Transport replay guard only. Core is authoritative across cold starts and long epochs.
     mutating func receiveNotifications(_ data: Data) -> [StandaloneRadarNotice] {
@@ -319,8 +334,16 @@ final class StandaloneRadarPresentation: NSObject, NSTableViewDataSource, NSTabl
     }
 
     func setDisconnected() {
-        guard state.connected else { return }
+        guard state.connected || state.idle else { return }
         state.setDisconnected()
+        items = []
+        refresh(selection: selectedItem)
+    }
+
+    /// No source authorized yet: the worker is healthy, so keep the entry point alive and say so.
+    func setIdle() {
+        guard state.setIdle() else { return }
+        items = []
         refresh(selection: selectedItem)
     }
 
@@ -363,8 +386,11 @@ final class StandaloneRadarPresentation: NSObject, NSTableViewDataSource, NSTabl
         let rect = screen.visibleFrame.insetBy(dx: 12, dy: 12)
         let width: CGFloat = min(330, rect.width)
         let height: CGFloat = 104
+        let dropBelow = tray.frame.midY > rect.midY
+        let bannerY = dropBelow ? max(rect.minY, tray.frame.minY - height - 8)
+                                : max(rect.minY, min(tray.frame.maxY + 8, rect.maxY - height))
         let panel = NSPanel(contentRect: NSRect(x: max(rect.minX, min(tray.frame.maxX - width, rect.maxX - width)),
-                                                 y: max(rect.minY, min(tray.frame.maxY + 8, rect.maxY - height)),
+                                                 y: bannerY,
                                                  width: width, height: height),
                             styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
         panel.isReleasedWhenClosed = false
@@ -452,7 +478,7 @@ final class StandaloneRadarPresentation: NSObject, NSTableViewDataSource, NSTabl
         let region = screen.visibleFrame.insetBy(dx: 12, dy: 12)
         let width: CGFloat = petEnabled ? 364 : 248
         let x = reset ? region.maxX - width : tray.frame.maxX - width
-        let y = reset ? region.minY : tray.frame.minY
+        let y = reset ? region.maxY - 52 : tray.frame.minY
         tray.setFrame(NSRect(x: max(region.minX, min(x, region.maxX - width)),
                              y: max(region.minY, min(y, region.maxY - 52)), width: width, height: 52), display: true)
     }
@@ -548,7 +574,11 @@ final class StandaloneRadarPresentation: NSObject, NSTableViewDataSource, NSTabl
         refreshEntrypoints()
         refreshReminder()
         summary.stringValue = state.summary
-        empty.stringValue = state.connected ? "暂无可显示的会话。" : "等待来源状态。可打开连接与诊断查看详情。"
+        if !state.connected && state.idle {
+            empty.stringValue = "还没有接入任何来源。点「接入诊断…」→「发现并接入…」逐个授权。"
+        } else {
+            empty.stringValue = state.connected ? "暂无可显示的会话。" : "等待来源状态。可打开连接与诊断查看详情。"
+        }
         empty.isHidden = !items.isEmpty
         restoringSelection = true
         table.reloadData()
@@ -636,8 +666,12 @@ final class StandaloneRadarPresentation: NSObject, NSTableViewDataSource, NSTabl
         if !detail.isVisible, let screen = tray?.screen ?? NSScreen.main, let tray {
             let visible = screen.visibleFrame.insetBy(dx: 12, dy: 12)
             let frame = detail.frame
+            // The capsule lives in the top strip, so the panel opens below it when it is in the upper half.
+            let dropBelow = tray.frame.midY > visible.midY
+            let y = dropBelow ? max(visible.minY, tray.frame.minY - frame.height - 8)
+                              : max(visible.minY, min(tray.frame.maxY + 8, visible.maxY - frame.height))
             detail.setFrameOrigin(NSPoint(x: max(visible.minX, min(tray.frame.maxX - frame.width, visible.maxX - frame.width)),
-                                         y: max(visible.minY, min(tray.frame.maxY + 8, visible.maxY - frame.height))))
+                                         y: y))
         }
         if hasUnreadReminder {
             hasUnreadReminder = false

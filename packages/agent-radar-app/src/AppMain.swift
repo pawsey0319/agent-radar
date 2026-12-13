@@ -434,6 +434,10 @@ final class RadarApplication: NSObject, NSApplicationDelegate {
                 if feed?["ok"] as? Bool == true {
                     self.backendProblem = nil
                     self.presentation?.receiveFeed(data)
+                } else if feed?["code"] as? String == "NO_CONNECTED_SOURCE" {
+                    // Healthy worker with nothing authorized yet: this is a first-run state, not an outage.
+                    self.backendProblem = nil
+                    self.presentation?.setIdle()
                 } else {
                     self.backendProblem = feed?["code"] as? String ?? "OFFLINE"
                     self.presentation?.setDisconnected()
