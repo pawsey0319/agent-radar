@@ -13,9 +13,9 @@
 | `node packages/agent-radar-app/scripts/doctor.mjs` | exit 0，6/6 PASS |
 | `bash packages/agent-radar-app/scripts/uninstall-local.sh` | exit 0，移除 37 个文件 + receipt |
 
-卸载后 `HOME` 为空；副本 before/after `sha256` 逐字节相同。核对时字节：根 README `ae9f75dc…c4eb`、`docs/install-for-agents.md` `b5ea10ab…a135`。
+卸载后 `HOME` 为空；副本 before/after `sha256` 逐字节相同。那次核对针对的是开发工作区里的同名文件（`docs/install-for-agents.md` 当时 `b5ea10ab…a135`）。本仓库的该文件为公开发布做过路径清理，当前字节见根 `README.md` 的 SHA-256 表。
 
-同一轮核对：申请 `docs/verify` 下的交付物清单 54/54、25/25、29/29、30/30、14/14、34/34、12/12、20/20 全部通过；旧的构建记录 SHA 只出现在标注为历史的说明里。
+同一轮核对（针对开发工作区那份交付面）：逐文件清单 54/54、25/25、29/29、30/30、14/14、34/34、12/12、20/20 全部通过；旧的构建记录 SHA 只出现在标注为历史的说明里。
 
 ## 2. 本仓库（瘦身后）实跑（2026-12-13）
 

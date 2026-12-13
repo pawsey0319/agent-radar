@@ -109,7 +109,7 @@ bash packages/agent-radar-app/scripts/uninstall-local.sh
 
 | 文件 | SHA-256 |
 |---|---|
-| `docs/install-for-agents.md` | `b5ea10ab769f26e7a292d4b113762c733725c29f160f0f426cf5506797e8a135` |
+| `docs/install-for-agents.md` | `95126e150293effd3f53aee71605bf1826136359aac2830e8d98794b030a32e2` |
 | `packages/agent-radar-app/scripts/install-local.sh` | `08d5e5a4590cb76f537e5150f83d1030d39175a79b6a04a0fd3e7ee738395a79` |
 | `packages/agent-radar-app/scripts/uninstall-local.sh` | `588e86b8c13fc4d20de01f69eea885f6591793c0617a95746add21384345d6d4` |
 | `packages/agent-radar-app/scripts/doctor.mjs` | `c47ab7d5b3d39aea8acbeaa23ca0d16fbe24eb99541a6e1643ff2861cb28c038` |
