@@ -1,0 +1,56 @@
+{
+  "status": "PREPARATION ONLY — no signing authority or approved identity is recorded",
+  "required_frozen_inputs": [
+    "approved release name, bundle identifier, semantic version and monotonically increasing build",
+    "approved minimum macOS and supported architectures; exact matching Node distribution for each architecture, LICENSE, and headers",
+    "reviewed source snapshot, pinned source and Node manifest hashes, exact toolchain, build recipe hash and staged App manifest",
+    "Developer ID Application identity available on the authorized signing Mac (private key stays in local Keychain or managed signer); same Team ID for every nested Mach-O and outer App",
+    "approved entitlement allowlist per executable and later fingerprint-bound authorization for signing/notarization"
+  ],
+  "objects_inside_out": [
+    {
+      "path": "Contents/Resources/runtime/src/writer-lock.node",
+      "role": "N-API loadable bundle, signed first",
+      "hardened_runtime": true,
+      "entitlements": []
+    },
+    {
+      "path": "Contents/Resources/node/bin/node",
+      "role": "nested Node executable used by worker and hooks",
+      "hardened_runtime": true,
+      "entitlements": [],
+      "conditional_entitlements": ["com.apple.security.cs.allow-jit"],
+      "condition": "Only if a separately approved signed/no-exception run of the exact bundled Node and workload proves it necessary; repeat soak and gate checks after enabling. No conditional entitlement is injected by preflight."
+    },
+    {
+      "path": ".",
+      "role": "outer .app seals Info.plist, JavaScript, licenses and signed nested code; applies Hardened Runtime to main AppKit executable",
+      "hardened_runtime": true,
+      "entitlements": []
+    }
+  ],
+  "denied_exceptions": [
+    "com.apple.security.get-task-allow",
+    "com.apple.security.cs.debugger",
+    "com.apple.security.cs.allow-unsigned-executable-memory",
+    "com.apple.security.cs.allow-dyld-environment-variables",
+    "com.apple.security.cs.disable-library-validation",
+    "com.apple.security.cs.disable-executable-page-protection",
+    "com.apple.security.automation.apple-events",
+    "com.apple.security.files.user-selected.read-write"
+  ],
+  "permissions": {
+    "app_sandbox": "Not enabled by this Developer ID candidate plan; source-specific explicit consent is not an OS sandbox. Validate bounded writes/read and OS TCC behavior on a clean standard account.",
+    "app_owned": "Only ~/Library/{Application Support,Logs,Caches}/<approved Bundle ID>/ and ~/Library/Preferences/<approved Bundle ID>.plist where used. Private stdio and local Unix socket; no listener exposed to the network.",
+    "provider_scope": "Claude Code/Codex only change individually previewed config portions after consent; other configured roots read-only; optional DSH approved loopback only.",
+    "not_requested": ["Full Disk Access", "Accessibility control", "Screen Recording", "Input Monitoring", "Apple Events", "account credentials", "Keychain access"],
+    "login_item": "Off; no automatic setup."
+  },
+  "external_dmg_after_app_signing_only": {
+    "certificate_kind": "Developer ID Application, not Developer ID Installer",
+    "timestamp": true,
+    "entitlements": [],
+    "hardened_runtime": "not applicable to disk image; all executable code within must separately hold required flags",
+    "status": "not authorized in t24"
+  }
+}

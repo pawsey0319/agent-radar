@@ -1,0 +1,13 @@
+{
+  "name": "Agent Radar - T24 DRY RUN",
+  "bundle_id": "dev.agent-radar.fixture.t24",
+  "version": "0.0.0",
+  "build": "1",
+  "macos_min": "26.0",
+  "arch": "arm64",
+  "sdk_build": "26A425",
+  "swift": "Apple Swift version 6.4 (swiftlang-6.4.0.34.1 clang-2100.3.34.1)",
+  "clang": "Apple clang version 21.0.0 (clang-2100.3.34.2)",
+  "source_manifest_sha256": "82d1980ad7a8316ee36019eb0fc47fc1632da55732a5346b1e1cb17ba32abe2e",
+  "node_manifest_sha256": "af2120c38a05501077f2e74bb97c6e5b7c7f3f9850f917e02c9c69e494ef7523"
+}

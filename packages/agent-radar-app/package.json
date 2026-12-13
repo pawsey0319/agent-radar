@@ -1,0 +1,8 @@
+{
+  "name": "@agent-radar/app-runtime",
+  "private": true,
+  "type": "module",
+  "exports": "./src/runtime.js",
+  "scripts": { "test": "node --test test/*.test.mjs" },
+  "engines": { "node": ">=22" }
+}
