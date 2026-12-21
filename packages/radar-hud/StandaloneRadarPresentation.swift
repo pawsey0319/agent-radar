@@ -1,5 +1,71 @@
 import AppKit
 
+enum RadarUpdateCheck {
+    struct Release: Decodable {
+        struct Asset: Decodable {
+            let name: String
+            let browser_download_url: String
+        }
+        let tag_name: String
+        let body: String?
+        let draft: Bool
+        let prerelease: Bool
+        let assets: [Asset]
+    }
+    struct Result {
+        let message: String
+        let download: URL?
+    }
+    static let endpoint = URL(string: "https://api.github.com/repos/pawsey0319/agent-radar/releases/latest")!
+
+    static func version(_ raw: String) -> [Int]? {
+        let value = raw.hasPrefix("v") ? String(raw.dropFirst()) : raw
+        let parts = value.split(separator: ".", omittingEmptySubsequences: false)
+        guard parts.count == 3 else { return nil }
+        var numbers: [Int] = []
+        for part in parts {
+            guard !part.isEmpty, part.count <= 9, part.utf8.allSatisfy({ $0 >= 48 && $0 <= 57 }),
+                  let number = Int(part) else { return nil }
+            numbers.append(number)
+        }
+        return numbers
+    }
+
+    static func evaluate(data: Data, current: String, architecture: String) throws -> Result {
+        guard data.count <= 1_000_000, let installed = version(current) else { throw URLError(.cannotParseResponse) }
+        let release = try JSONDecoder().decode(Release.self, from: data)
+        guard !release.draft, !release.prerelease, let latest = version(release.tag_name) else { throw URLError(.cannotParseResponse) }
+        guard installed.lexicographicallyPrecedes(latest) else {
+            return Result(message: "当前版本 \(current)，已是最新正式版。", download: nil)
+        }
+        let tag = release.tag_name
+        let compatible = release.assets.compactMap { asset -> URL? in
+            let name = asset.name.lowercased()
+            guard (name.hasSuffix(".zip") || name.hasSuffix(".dmg")),
+                  name.contains("mac") || name.contains("darwin"),
+                  name.contains(architecture.lowercased()) || name.contains("universal"),
+                  !name.contains(".."), !name.contains("/"), !name.contains("\\"),
+                  let url = URL(string: asset.browser_download_url), url.scheme == "https",
+                  url.host == "github.com", url.user == nil, url.password == nil, url.port == nil,
+                  url.query == nil, url.fragment == nil,
+                  url.path == "/pawsey0319/agent-radar/releases/download/\(tag)/\(asset.name)" else { return nil }
+            return url
+        }
+        let notes = String(String.UnicodeScalarView((release.body ?? "").unicodeScalars.filter { !CharacterSet.controlCharacters.contains($0) }).prefix(220))
+        let detail = notes.isEmpty ? "" : "\n更新说明：\(notes)"
+        if compatible.count == 1 {
+            return Result(message: "发现新版本 \(tag)（当前 \(current)）。\(detail)", download: compatible[0])
+        }
+        return Result(message: "发现新版本 \(tag)（当前 \(current)），暂无可确定的兼容安装包。\(detail)", download: nil)
+    }
+
+    static func response(data: Data, status: Int, current: String, architecture: String) throws -> Result {
+        if status == 404 { return Result(message: "暂无可用正式版本，或发布信息暂时无法访问。", download: nil) }
+        guard status == 200 else { throw URLError(.badServerResponse) }
+        return try evaluate(data: data, current: current, architecture: architecture)
+    }
+}
+
 private func sourceName(_ src: String, _ client: String?) -> String {
     switch src {
     case "claude", "claude-code": return "Claude Code CLI"
@@ -502,7 +568,7 @@ private struct StandaloneRadarCompletionBook: Codable {
 struct StandaloneRadarDisplayState {
     private(set) var feed: StandaloneRadarFeed?
     private(set) var connected = false
-    /// Worker answered but no source is authorized yet: reachable, not broken.
+    /// Worker answered but no source is delivering tasks: reachable, not broken.
     private(set) var idle = false
     private(set) var offline = false
     private var seenNoticeIDs: Set<String> = []
@@ -539,7 +605,7 @@ struct StandaloneRadarDisplayState {
         return changed
     }
 
-    /// No source authorized yet. The worker is healthy, so this is not an outage.
+    /// No source is delivering tasks, but the worker is healthy.
     @discardableResult mutating func setIdle() -> Bool {
         let changed = connected || feed != nil || !idle
         connected = false
@@ -1189,6 +1255,11 @@ final class StandaloneRadarPresentation: NSObject, NSTableViewDataSource, NSTabl
     private var presentedCount = 0
     private var settingsWindow: NSWindow?
     private var settingsRoot: NSView?
+    private var updateStatus: NSTextField?
+    private var updateButton: NSButton?
+    private var updateDownloadButton: NSButton?
+    private var updateDownloadURL: URL?
+    private var updateTask: Task<Void, Never>?
 
     private enum Pref {
         static let settings = "StandaloneRadar.preferences.v1"
@@ -1442,7 +1513,7 @@ final class StandaloneRadarPresentation: NSObject, NSTableViewDataSource, NSTabl
         refresh(selection: selectedItem)
     }
 
-    /// No source authorized yet: the worker is healthy, so keep the entry point alive and say so.
+    /// No source is delivering tasks; keep the entry point available while the worker is healthy.
     func setIdle() {
         guard state.setIdle() else { return }
         updateVisibleItems()
@@ -1522,7 +1593,7 @@ final class StandaloneRadarPresentation: NSObject, NSTableViewDataSource, NSTabl
 
     @objc func showSettings() {
         if settingsWindow == nil {
-            let root = NSView(frame: NSRect(x: 0, y: 0, width: 600, height: 240))
+            let root = NSView(frame: NSRect(x: 0, y: 0, width: 600, height: 330))
             let window = NSWindow(contentRect: root.bounds, styleMask: [.titled, .closable], backing: .buffered, defer: false)
             window.title = "Agent Radar 设置"
             window.isReleasedWhenClosed = false
@@ -1531,24 +1602,74 @@ final class StandaloneRadarPresentation: NSObject, NSTableViewDataSource, NSTabl
             func label(_ title: String, _ frame: NSRect) {
                 let field = NSTextField(labelWithString: title); field.frame = frame; root.addSubview(field)
             }
-            label("数字胶囊与提醒", NSRect(x: 24, y: 188, width: 250, height: 24))
+            label("数字胶囊与提醒", NSRect(x: 24, y: 278, width: 250, height: 24))
             for (i, title) in ["胶囊动效", "声音", "右上角提醒", "专注时段", "隐藏提醒标题", "横向胶囊"].enumerated() {
                 let button = NSButton(checkboxWithTitle: title, target: self, action: #selector(toggleSetting(_:)))
-                button.tag = i; button.frame = NSRect(x: 28 + (i % 3) * 180, y: 145 - (i / 3) * 34, width: 170, height: 24)
+                button.tag = i; button.frame = NSRect(x: 28 + (i % 3) * 180, y: 235 - (i / 3) * 34, width: 170, height: 24)
                 button.identifier = NSUserInterfaceItemIdentifier("setting.\(i)"); root.addSubview(button)
             }
-            label("提醒类型", NSRect(x: 24, y: 65, width: 200, height: 24))
+            label("提醒类型", NSRect(x: 24, y: 155, width: 200, height: 24))
             let categoryNames = [("完成", "done"), ("失败", "failed"), ("待答", "needs-answer"), ("待批", "needs-approval"), ("取消", "canceled")]
             for (i, pair) in categoryNames.enumerated() {
                 let button = NSButton(checkboxWithTitle: pair.0, target: self, action: #selector(toggleCategory(_:)))
-                button.frame = NSRect(x: 28 + i * 104, y: 28, width: 100, height: 24)
+                button.frame = NSRect(x: 28 + i * 104, y: 118, width: 100, height: 24)
                 button.identifier = NSUserInterfaceItemIdentifier("category.\(pair.1)"); root.addSubview(button)
             }
             let connection = NSButton(title: "连接管理…", target: self, action: #selector(openConnections))
-            connection.frame = NSRect(x: 438, y: 184, width: 138, height: 32); root.addSubview(connection)
+            connection.frame = NSRect(x: 438, y: 274, width: 138, height: 32); root.addSubview(connection)
+            let current = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "未知"
+            let status = NSTextField(wrappingLabelWithString: "当前版本 \(current)。检查更新时将连接 GitHub。")
+            status.frame = NSRect(x: 28, y: 16, width: 360, height: 90)
+            status.identifier = NSUserInterfaceItemIdentifier("update.status")
+            root.addSubview(status); updateStatus = status
+            let check = NSButton(title: "检查更新", target: self, action: #selector(checkForUpdates))
+            check.frame = NSRect(x: 426, y: 70, width: 150, height: 30)
+            check.identifier = NSUserInterfaceItemIdentifier("update.check")
+            root.addSubview(check); updateButton = check
+            let download = NSButton(title: "下载更新", target: self, action: #selector(downloadUpdate))
+            download.frame = NSRect(x: 426, y: 30, width: 150, height: 30)
+            download.identifier = NSUserInterfaceItemIdentifier("update.download")
+            download.isEnabled = false
+            root.addSubview(download); updateDownloadButton = download
         }
         refreshSettingsControls()
         if allowsFocusChanges { NSApp.activate(ignoringOtherApps: true); settingsWindow?.makeKeyAndOrderFront(nil) }
+    }
+    @objc private func checkForUpdates() {
+        guard updateTask == nil else { return }
+        guard let current = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String,
+              RadarUpdateCheck.version(current) != nil else {
+            updateStatus?.stringValue = "无法读取当前版本，暂时不能检查更新。"
+            return
+        }
+        updateDownloadURL = nil; updateDownloadButton?.isEnabled = false
+        updateButton?.isEnabled = false; updateStatus?.stringValue = "正在检查更新…"
+        updateTask = Task { @MainActor [weak self] in
+            defer { self?.updateTask = nil; self?.updateButton?.isEnabled = true }
+            do {
+                var request = URLRequest(url: RadarUpdateCheck.endpoint, timeoutInterval: 15)
+                request.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
+                let (data, response) = try await URLSession.shared.data(for: request)
+                guard let http = response as? HTTPURLResponse, http.url?.host == "api.github.com" else { throw URLError(.badServerResponse) }
+                #if arch(arm64)
+                let architecture = "arm64"
+                #elseif arch(x86_64)
+                let architecture = "x86_64"
+                #else
+                let architecture = "unsupported"
+                #endif
+                let result = try RadarUpdateCheck.response(data: data, status: http.statusCode, current: current, architecture: architecture)
+                self?.updateStatus?.stringValue = result.message
+                self?.updateDownloadURL = result.download
+                self?.updateDownloadButton?.isEnabled = result.download != nil
+            } catch {
+                self?.updateStatus?.stringValue = "检查失败，请确认网络连接后重试。"
+            }
+        }
+    }
+    @objc private func downloadUpdate() {
+        guard let url = updateDownloadURL else { return }
+        if !NSWorkspace.shared.open(url) { updateStatus?.stringValue = "无法打开下载链接，请检查默认浏览器。" }
     }
     @objc private func openConnections() { onDiagnostics() }
     private func refreshSettingsControls() {
@@ -2058,8 +2179,9 @@ final class StandaloneRadarPresentation: NSObject, NSTableViewDataSource, NSTabl
         // Diagnostics can change while the feed remains byte-identical. Keep the
         // header, empty state, compact counter and accessibility text in sync.
         let coverage = coverageMessage
+        let unavailableSummary = state.idle && missingDSH ? "\(state.summary) · \(coverage)" : state.summary
         if counts == nil {
-            summary.stringValue = state.summary
+            summary.stringValue = unavailableSummary
             empty.stringValue = "运行数待确认"
         } else if uncertainCount {
             summary.stringValue = items.isEmpty ? coverage : "已知 \(items.count) 项 · \(coverage)"
@@ -2078,7 +2200,7 @@ final class StandaloneRadarPresentation: NSObject, NSTableViewDataSource, NSTabl
             let labels = parts.filter { $0.0 > 0 }.map { "\($0.0) \($0.1)" }
             if uncertainCount { return (labels + [coverage]).joined(separator: " · ") }
             return labels.isEmpty ? "暂无任务" : labels.joined(separator: " · ")
-        } ?? state.summary
+        } ?? unavailableSummary
         let pill = capsule.model.pill.map { "，\($0)" } ?? ""
         capsule.toolTip = running + visibleSummary + pill + "\n" + StandaloneRadarStatusMenu.keyboardHint
         capsule.setAccessibilityHelp(StandaloneRadarStatusMenu.keyboardHint)

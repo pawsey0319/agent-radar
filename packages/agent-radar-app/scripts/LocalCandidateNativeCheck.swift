@@ -119,8 +119,9 @@ import Foundation
         guard let settingsPanel = app.windows.first(where: { $0.title == "Agent Radar 设置" }),
               let settingsView = settingsPanel.contentView else { require(false, "missing settings"); return }
         let settingsButtons = buttons(settingsView)
-        require(Set(settingsButtons.map(\.title)) == Set(["胶囊动效", "声音", "右上角提醒", "专注时段", "隐藏提醒标题", "横向胶囊", "完成", "失败", "待答", "待批", "取消", "连接管理…"]),
+        require(Set(settingsButtons.map(\.title)) == Set(["胶囊动效", "声音", "右上角提醒", "专注时段", "隐藏提醒标题", "横向胶囊", "完成", "失败", "待答", "待批", "取消", "连接管理…", "检查更新", "下载更新"]),
                 "settings expose only digital capsule, notifications, and connections")
+        require(settingsButtons.first { $0.title == "下载更新" }?.isEnabled == false, "download remains disabled before checking")
         let horizontal = settingsButtons.first { $0.title == "横向胶囊" }
         require(horizontal?.state == .on, "previous horizontal preference retained")
         horizontal?.performClick(nil)
@@ -151,11 +152,34 @@ import Foundation
         connectionPanel.render(rows: unsupported, online: true, busy: false)
         func hasCoverageText(_ view: NSView) -> Bool {
             if let field = view as? NSTextField, field.stringValue == "未接入 · 不计入任务数",
-               field.toolTip?.contains("当前没有可用的只读任务接口") == true && field.accessibilityLabel() == field.toolTip { return true }
+               field.toolTip?.contains("当前没有可用的只读任务通道") == true && field.accessibilityLabel() == field.toolTip { return true }
             return view.subviews.contains { hasCoverageText($0) }
         }
         require(hasCoverageText(connectionPanel), "DSH unsupported description and accessibility help")
         try snapshot(connectionPanel, named: "connections-unsupported.png", support: support)
+        require(!RadarApplication.disconnectedWithoutSources([connections[0]]),
+                "no-source feed can arrive before the last DSH diagnostics are updated")
+        for reason in ["OFFLINE", "TIMEOUT", "UNSUPPORTED"] {
+            let row: [String: Any] = ["src":"dsh", "state":reason == "UNSUPPORTED" ? "unsupported" : "detected",
+                                      "reason":reason, "authorized":true]
+            let state = RadarApplication.hudSourceState(row, state: row["state"] as! String)
+            require(state == "unsupported" && !RadarApplication.disconnectedWithoutSources([row]),
+                    "optional DSH \(reason) is a coverage gap, not a global outage")
+            connectionPanel.render(rows: [row], online: true, busy: false)
+            require(hasCoverageText(connectionPanel), "connection panel describes DSH \(reason) as unavailable")
+            view.setSourceStates(["dsh":state])
+            view.setIdle()
+            let text = capsule.accessibilityLabel() ?? ""
+            require(text.contains("未含 DSH") && !text.contains("已断开") && !text.contains("正在运行 0"),
+                    "DSH-only gap displays partial coverage without suggesting zero or an outage")
+        }
+        let codexOffline: [String: Any] = ["src":"codex", "state":"detected", "reason":"OFFLINE", "authorized":true]
+        require(RadarApplication.disconnectedWithoutSources([unsupported[0], codexOffline]) &&
+                RadarApplication.hudSourceState(codexOffline, state: "detected") == "interrupted",
+                "loss of a previously authorized non-DSH source still reports an outage")
+        view.setDisconnected()
+        require(capsule.accessibilityLabel()?.contains("已断开") == true, "a worker failure still reports a global outage")
+        view.setSourceStates([:])
         func choose(_ label: String) {
             let index = menu.indexOfItem(withTitle: label)
             require(index >= 0, "missing HUD menu item: \(label)")

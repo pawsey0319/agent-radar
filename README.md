@@ -1,13 +1,14 @@
 # Agent Radar
 
-**独立 macOS 多 Agent 运行雷达**：菜单栏里一个不抢焦点的胶囊，谁在跑就显示谁——Claude Code、Codex、Claude Desktop、WorkBuddy、DuMate，以及可选的 DSH。它只读本地状态，不接管任何账号，也不需要先装 DSH。
+**独立 macOS 多 Agent 运行雷达**：菜单栏里一个不抢焦点的数字胶囊，谁在跑就显示谁——Claude Code、Codex、Claude Desktop、WorkBuddy、DuMate，以及可选的 DSH。它只读本地状态，不接管任何账号，也不需要先装 DSH。
 
 当前是**源码分发**的开源项目，只通过 GitHub 发布，**不上架任何应用商店**。
 
 ## 这是什么
 
 - 六源只读接入：Claude Code、Codex、Claude Desktop、WorkBuddy、DuMate、DSH（可选）。
-- 菜单栏胶囊（可选宠物外观）+ 提醒浮窗/历史；按来源逐个预览、授权、撤销。
+- 菜单栏数字胶囊 + 提醒浮窗；按来源逐个预览、授权、撤销。
+- 在设置中手动检查 GitHub 正式版本；发现适用于本机架构的安装包后，可点击下载，由浏览器处理。
 - 每个来源独立连接；未授权、断联或能力不足时明确显示，不推断、不代批准、不代回答。
 - 本地数据在 `~/Library/Application Support/dev.agent-radar.standalone.local/`；安装器不改写任何 Agent 的 hook 或账号配置。
 
@@ -49,6 +50,12 @@ ZIP/tarball 副本没有 `.git`，构建证据里的 `Git base` 会写 `unknown`
 
 提示词里只出现仓库中真实存在的脚本与命令；完整的中英双语版本、参数和失败处理见 [`docs/install-for-agents.md`](docs/install-for-agents.md)。
 
+### 检查更新
+
+打开“设置与连接”，点击“检查更新”。应用会连接 GitHub，显示当前版本、最新正式版本和简短更新说明。若正式 Release 包含唯一匹配本机架构的 macOS ZIP 或 DMG，点击“下载更新”会在默认浏览器打开下载链接。检查不会发送会话或授权数据，也不会自动安装、替换应用或重启。
+
+当前通过 [GitHub Releases](https://github.com/pawsey0319/agent-radar/releases) 发布源码。新版本仅含源码时，应用会提示发现新版本，但不会启用“下载更新”；请从该版本的源码重新构建。开发者发布安装包时需使用 `v主版本.次版本.修订号` 标签，并在资产文件名中包含 `mac` 或 `darwin` 以及 `arm64`、`x86_64` 或 `universal`。来源链接和资产名必须对应本仓库的 Release。下载链接检查不能代替签名、公证或文件完整性验证。
+
 ### 它会执行的三条命令
 
 | 步骤 | 命令 | 结果 |
@@ -74,7 +81,7 @@ App 只驻留菜单栏；源码分发路径没有 quarantine，不需要 Gatekee
 - **不需要 Apple 开发者证书**：不签名、不公证、不需要 Gatekeeper 放行或管理员权限。
 - **不上架应用商店**：只通过 GitHub 源码分发。
 - **不接管任何账号**：不读取登录态、不代批准/回答、不改写 Agent 配置；hook 仅在你于 App 内逐源授权时由适配器写入。
-- **不需要先装 DSH**：DSH 只是可选来源；没有 DSH 时其余五源独立工作。
+- **不需要先装 DSH**：DSH 只是可选来源。其数据通道不可用时，雷达标注“未含 DSH”，其他已连接来源仍可工作；无连接器的完整 DSH 任务读取及精确会话跳转仍未验证。
 
 ## 已知限制（当前字节，不美化）
 
@@ -99,7 +106,7 @@ node packages/agent-radar-app/scripts/doctor.mjs
 bash packages/agent-radar-app/scripts/uninstall-local.sh
 ```
 
-预期：测试 `84 tests / 83 pass / 1 skip / 0 fail`；install、doctor、uninstall 均 exit 0，doctor 6/6 PASS。最后一条会卸载本次安装，验证后如需使用请重新安装。
+测试数会随功能变化。install、doctor、uninstall 的目标均为 exit 0，doctor 6/6 PASS。最后一条会卸载本次安装，验证后如需使用请重新安装。
 
 ### 没有别的门禁脚本
 
@@ -110,10 +117,10 @@ bash packages/agent-radar-app/scripts/uninstall-local.sh
 | 文件 | SHA-256 |
 |---|---|
 | `docs/install-for-agents.md` | `95126e150293effd3f53aee71605bf1826136359aac2830e8d98794b030a32e2` |
-| `packages/agent-radar-app/scripts/install-local.sh` | `08d5e5a4590cb76f537e5150f83d1030d39175a79b6a04a0fd3e7ee738395a79` |
+| `packages/agent-radar-app/scripts/install-local.sh` | `4ba9f1b4049f6256690ccb544948acd206f30414c7118accecbf2eca171edab3` |
 | `packages/agent-radar-app/scripts/uninstall-local.sh` | `588e86b8c13fc4d20de01f69eea885f6591793c0617a95746add21384345d6d4` |
 | `packages/agent-radar-app/scripts/doctor.mjs` | `c47ab7d5b3d39aea8acbeaa23ca0d16fbe24eb99541a6e1643ff2861cb28c038` |
-| `packages/agent-radar-app/scripts/build-local-candidate.sh` | `45ef88173560d35d2b8f598715fb81d4cfd0bb25177907b25875258573ba44b9` |
+| `packages/agent-radar-app/scripts/build-local-candidate.sh` | `39d4f944e19cab5d6b37cbd076b042d900f68b7b28aad1b4968a60cd3256b307` |
 
 逐字节来源、干净 HOME 实跑与真机复证记录见 [`docs/verification.md`](docs/verification.md)。
 
@@ -122,7 +129,7 @@ bash packages/agent-radar-app/scripts/uninstall-local.sh
 ```
 packages/agent-radar-app/   独立 App：Swift 宿主、worker、六源 provider、安装脚本与测试
 packages/radar-core/        共享核心：投影、适配器、终态账本
-packages/radar-hud/         胶囊/宠物两套外观的 Swift 呈现层
+packages/radar-hud/         数字胶囊、会话面板与提醒卡的 Swift 呈现层
 docs/specs/                 可复刻规格
 docs/install-for-agents.md  给 agent 的安装说明
 docs/known-limitations.md   已知限制与能力边界

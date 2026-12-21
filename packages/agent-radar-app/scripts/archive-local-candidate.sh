@@ -8,7 +8,7 @@ name='Agent Radar - LOCAL UNSIGNED.app'
 bundle="$build/$name"
 [[ -d "$bundle" && ! -L "$bundle" ]]
 version=$(/usr/bin/plutil -extract CFBundleShortVersionString raw "$bundle/Contents/Info.plist")
-[[ "$version" == 0.16.0 ]]
+[[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
 archive="Agent-Radar-v$version-LOCAL-UNSIGNED.zip"
 [[ ! -e "$build/$archive" && ! -L "$build/$archive" ]]
 check=$(mktemp -d "$build/unpacked.XXXXXXXX")

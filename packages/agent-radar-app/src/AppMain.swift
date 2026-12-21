@@ -465,7 +465,7 @@ final class RadarApplication: NSObject, NSApplicationDelegate {
                     self.feedUnavailable = false
                     self.presentation?.receiveFeed(data)
                 } else if self.noConnectedSource {
-                    // Distinguish a healthy first-run worker from loss of all authorized sources.
+                    // A healthy worker may have no task sources, including when only optional DSH drops.
                     self.feedUnavailable = false
                 } else {
                     self.feedUnavailable = true
@@ -545,9 +545,10 @@ final class RadarApplication: NSObject, NSApplicationDelegate {
             if state == nil || reason == "NOT_CHECKED" { return "检查中…" }
             if state == "not-installed" { return "未安装" }
             if state == "permission-denied" { return "不可用 · 权限不足" }
-            if state == "unsupported" {
-                return src == "dsh" ? "已发现 DSH，当前没有可用的只读任务接口；可在 DSH 查看任务，之后重新检测" : "不可用 · 暂不支持"
+            if RadarApplication.isDSHFeedUnavailable(row) {
+                return "DSH 当前没有可用的只读任务通道；可在 DSH 查看任务，之后重新检测"
             }
+            if state == "unsupported" { return "不可用 · 暂不支持" }
             if canConnect {
                 if polling { return "可用只读模式" }
                 if authorized || reason == "VERSION_CHANGED" || reason == "CONFIG_DRIFT" { return "需重新确认" }
@@ -655,7 +656,7 @@ final class RadarApplication: NSObject, NSApplicationDelegate {
             navigation.title = dsh?.row["navigationEnabled"] as? Bool == true ? "定位与进度已授权" : "开启会话定位与进度"
             for (source, row) in zip(sources, controls) {
                 let revoke = source.authorized || source.pending
-                let noDSHFeed = online && source.src == "dsh" && source.state == "unsupported" && !source.pending
+                let noDSHFeed = online && !source.pending && RadarApplication.isDSHFeedUnavailable(source.row)
                 row.status.stringValue = noDSHFeed ? "未接入 · 不计入任务数" : (online ? source.status : "不可用")
                 row.status.toolTip = noDSHFeed ? source.status : nil
                 row.status.setAccessibilityLabel(noDSHFeed ? source.status : row.status.stringValue)
@@ -709,12 +710,26 @@ final class RadarApplication: NSObject, NSApplicationDelegate {
         NSApp.activate(ignoringOtherApps: true)
         connectionWindow?.makeKeyAndOrderFront(nil)
     }
-    private func refreshDiagnostics() {
-        if noConnectedSource {
-            if diagnostics.contains(where: { $0["authorized"] as? Bool == true }) {
-                presentation?.setDisconnected()
-            } else { presentation?.setIdle() }
+    nonisolated static func isDSHFeedUnavailable(_ row: [String: Any]) -> Bool {
+        guard row["src"] as? String == "dsh", let state = row["state"] as? String, state != "connected" else { return false }
+        return state == "unsupported" || ["OFFLINE", "TIMEOUT"].contains(row["reason"] as? String ?? "")
+    }
+
+    nonisolated static func disconnectedWithoutSources(_ rows: [[String: Any]]) -> Bool {
+        // The feed can report the unlink before diagnostics report why. Don't
+        // turn a previous DSH grant (even with its last state still connected) into a global outage.
+        rows.contains { row in
+            row["authorized"] as? Bool == true && row["src"] as? String != "dsh"
         }
+    }
+
+    nonisolated static func hudSourceState(_ row: [String: Any], state: String) -> String {
+        if isDSHFeedUnavailable(row) { return "unsupported" }
+        let interrupted = row["authorized"] as? Bool == true && ["OFFLINE", "TIMEOUT"].contains(row["reason"] as? String ?? "")
+        return interrupted ? "interrupted" : state
+    }
+
+    private func refreshDiagnostics() {
         panel?.render(rows: diagnostics, online: worker.isRunning, busy: actionInProgress, feedUnavailable: feedUnavailable)
         var sourceStates: [String: String] = [:]
         var sourceCoverageReasons: [String: String] = [:]
@@ -727,16 +742,16 @@ final class RadarApplication: NSObject, NSApplicationDelegate {
                         sourceCoverageReasons[src] = coverage["reason"] as? String ?? "UNKNOWN"
                         continue
                     }
-                    let interrupted = row["authorized"] as? Bool == true && ["OFFLINE", "TIMEOUT"].contains(row["reason"] as? String ?? "")
-                    // Preserve the explicit unsupported diagnosis for the HUD;
-                    // it is a coverage gap even without a previous grant.
-                    let noDSHFeed = src == "dsh" && state == "unsupported"
-                    sourceStates[src] = interrupted && !noDSHFeed ? "interrupted" : state
+                    sourceStates[src] = Self.hudSourceState(row, state: state)
                 }
             }
         }
         presentation?.setSourceCoverageReasons(sourceCoverageReasons)
         presentation?.setSourceStates(sourceStates)
+        if noConnectedSource {
+            if Self.disconnectedWithoutSources(diagnostics) { presentation?.setDisconnected() }
+            else { presentation?.setIdle() }
+        }
         let sources = worker.isRunning ? diagnostics.filter { $0["canOpenSource"] as? Bool == true } : []
         presentation?.setOpenableSources(Set(sources.compactMap { $0["src"] as? String }))
     }

@@ -29,4 +29,6 @@ isolated=(/usr/bin/env -i HOME="$fixtures/home" TMPDIR="$fixtures/tmp" PATH=/usr
 "${isolated[@]}" "$fixtures/window"
 "${isolated[@]}" xcrun swiftc "${flags[@]}" "$hud/StandaloneRadarPresentation.swift" "$hud/InstanceTargetTests.swift" -o "$fixtures/targets"
 "${isolated[@]}" "$fixtures/targets"
+"${isolated[@]}" xcrun swiftc "${flags[@]}" "$hud/StandaloneRadarPresentation.swift" "$hud/UpdateCheckTests.swift" -o "$fixtures/updates"
+"${isolated[@]}" "$fixtures/updates"
 printf '%s\n' 'PASS local candidate verification'
