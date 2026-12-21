@@ -5,6 +5,7 @@ import { lstat, open, readdir, realpath } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { promisify } from 'node:util'
+import { sessionTitle } from '../../../radar-core/src/parsers/dumate.js'
 import { contractError } from '../runtime.js'
 
 const exec = promisify(execFile)
@@ -32,7 +33,7 @@ function parse(line) {
     const { properties: props, type } = event
     if (!props || typeof props !== 'object') return null
     const sid = props.sessionID ?? props.sessionId ?? props.info?.id
-    if (!eligible(sid)) return null
+    if (!eligible(sid) || [props.sessionID, props.sessionId].some(id => id != null && id !== sid)) return null
     return { ts, type, props, sessionId: sid }
   } catch { return null }
 }
@@ -54,7 +55,8 @@ async function openRegular(path, authorizedDirectory) {
   const file = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK)
   try {
     const stat = await file.stat()
-    if (!stat.isFile()) throw contractError('PERMISSION_DENIED')
+    if (!stat.isFile() || stat.nlink !== 1 || stat.uid !== process.getuid() || (stat.mode & 0o022) ||
+        await realpath(path) !== path) throw contractError('PERMISSION_DENIED')
     return { file, stat, key: `${stat.dev}:${stat.ino}` }
   } catch (error) { await file.close(); throw error }
 }
@@ -82,8 +84,11 @@ export function createDuMateAdapter({ logDirectory = LOG_ROOT, intervalMs = 1000
   installedProbe = (signal) => detectInstalled(APP_PATHS, signal), runningProbe = detectRunning } = {}) {
   let authorizedDirectory
   const latestPath = join(logDirectory, LOG_NAME)
+  const legacyPlan = () => ({ reads: [logDirectory, latestPath], writes: [], dialogs: [],
+    risks: ['只读 AgtEvent.log 与同目录最近一次符合 AgtEvent-时间戳.log 的轮转文件；仅提取来源、时序及会话归属，不转发提示词或回答内容。'] })
   return {
     id: 'dumate',
+    legacyPlan,
     async detect({ signal }) {
       const app = await installedProbe(signal)
       if (!app.installed) return app
@@ -102,8 +107,8 @@ export function createDuMateAdapter({ logDirectory = LOG_ROOT, intervalMs = 1000
         if (error?.code === 'ENOENT') throw contractError('OFFLINE')
         throw error
       }
-      return { reads: [logDirectory, latestPath], writes: [], dialogs: [],
-        risks: ['只读 AgtEvent.log 与同目录最近一次符合 AgtEvent-时间戳.log 的轮转文件；仅提取来源、时序及会话归属，不转发提示词或回答内容。'] }
+      return { ...legacyPlan(), risks: ['只读 AgtEvent.log 与同目录最近一次符合 AgtEvent-时间戳.log 的轮转文件，提取状态、时序与会话归属。',
+        '同时读取同会话创建或更新记录的标题，脱敏并截断后显示在列表和提醒中，仍可能含私人信息。不展示提示词或回答。'] }
     },
     apply() { return [] },
     capabilities() { return [] },
@@ -113,6 +118,8 @@ export function createDuMateAdapter({ logDirectory = LOG_ROOT, intervalMs = 1000
       const { signal } = ctx
       authorizedDirectory = logDirectory
       const lineage = new Map()
+      const lineageAt = new Map()
+      const titles = new Map()
       const marker = new Map() // Dedicated to adapter-local vendor epoch evidence, never used to aggregate sessions.
       let timer, stopped = false, pending = Promise.resolve(), missing = 0, initial = true
       let historyKey, historyEnd
@@ -126,8 +133,15 @@ export function createDuMateAdapter({ logDirectory = LOG_ROOT, intervalMs = 1000
       function eventOf(row, line, metadataOnly) {
         const { ts, type, props, sessionId } = row
         const event = { kind: 'session', state: 'unknown', sessionId, ts, eventId: hash(line) }
+        const withTitles = ctx.titlesEnabled?.() === true
         if (type === 'session.updated' || type === 'session.created') {
           const info = props.info ?? {}
+          if ((info.id != null && info.id !== sessionId) || ts < (lineageAt.get(sessionId) ?? 0)) return null
+          if (withTitles && info.id === sessionId && Object.hasOwn(info, 'title') && ts >= (titles.get(sessionId)?.ts ?? 0)) {
+            const title = sessionTitle(info.title, [sessionId, info.parentID])
+            // An explicit clear must also fence older names during backfill.
+            put(titles, sessionId, { ts, title: title ?? null })
+          }
           const prior = lineage.get(sessionId)
           let evidence
           if (eligible(info.parentID) && info.parentID !== sessionId) evidence = { parentId: info.parentID }
@@ -136,22 +150,31 @@ export function createDuMateAdapter({ logDirectory = LOG_ROOT, intervalMs = 1000
           else evidence = prior
           if (!evidence) return null
           put(lineage, sessionId, evidence)
+          put(lineageAt, sessionId, ts)
+          if (withTitles) event.title = titles.get(sessionId)?.title
           return { ...event, ...evidence, kind: 'session-metadata' }
         }
         if (metadataOnly) return null
         Object.assign(event, lineage.get(sessionId))
+        if (withTitles) event.title = titles.get(sessionId)?.title
         const before = marker.get(sessionId) ?? {}
-        const newest = (before.ts ?? -Infinity) <= ts
-        const remember = (step, requestId = before.requestId) => {
-          if (newest) put(marker, sessionId, { step, ts, requestId })
-        }
-        if (type === 'session.status' && props.status?.type === 'busy') {
+        if (ts < (before.ts ?? -Infinity)) return null
+        const turn = props.turnID ?? props.turnId
+        if (turn != null && (!eligible(turn) || [props.turnID, props.turnId].some(id => id != null && id !== turn))) return null
+        const busy = type === 'session.status' && props.status?.type === 'busy'
+        const changed = !!turn && turn !== before.turn
+        if (changed && before.turn && !busy) return null
+        if (changed && before.past?.includes(turn)) return null
+        const past = changed && before.turn ? [...(before.past ?? []), before.turn].slice(-64) : before.past
+        if (turn) event.epochId = turn
+        const remember = (step, requestId) => put(marker, sessionId, { step, ts, requestId, turn: turn ?? before.turn, past })
+        if (busy) {
           // DuMate emits busy heartbeats; only a correlated reply / terminal clears a pending wait.
-          if (before.step === 'waiting') return null
+          if (before.step === 'waiting' && !changed || before.step === 'terminal' && turn && !changed) return null
           event.state = 'running'
-          if (newest && ['idle', 'terminal'].includes(before.step)) {
+          if (changed || ['idle', 'terminal'].includes(before.step)) {
             event.kind = 'session-start'
-            event.epochId = event.eventId
+            event.epochId ??= event.eventId
           }
           remember('busy')
         } else if (type === 'session.idle' || (type === 'session.status' && props.status?.type === 'idle')) {
@@ -172,7 +195,7 @@ export function createDuMateAdapter({ logDirectory = LOG_ROOT, intervalMs = 1000
           event.state = 'needs-answer'; event.requestId = props.id
           remember('waiting', props.id)
         } else if (type === 'question.replied') {
-          if (!eligible(props.requestID) || before.step !== 'waiting' || before.requestId !== props.requestID || !newest) return null
+          if (!eligible(props.requestID) || before.step !== 'waiting' || before.requestId !== props.requestID) return null
           event.requestId = props.requestID
           event.kind = 'wait-cleared'
           // A reply ends a wait, but is not a busy signal on its own.
@@ -211,7 +234,7 @@ export function createDuMateAdapter({ logDirectory = LOG_ROOT, intervalMs = 1000
         const anchor = start < ANCHOR_BYTES ? null : hash(bytes.subarray(start - ANCHOR_BYTES, start))
         return { key, offset, anchor }
       }
-      async function backfill() {
+      async function backfill(rotated) {
         const names = await readdir(authorizedDirectory)
         const latest = names.filter((name) => ARCHIVE.test(name)).sort().at(-1)
         if (!latest || stoppedNow()) return
@@ -219,11 +242,20 @@ export function createDuMateAdapter({ logDirectory = LOG_ROOT, intervalMs = 1000
         try {
           opened = await openRegular(join(authorizedDirectory, latest), authorizedDirectory)
           const from = Math.max(0, opened.stat.size - HIST_BYTES)
+          // A result can be appended after the last poll and rotated out before
+          // the next one. Drain only the same inode and verified byte boundary,
+          // never arbitrary archive history or an unrelated replacement file.
+          if (rotated?.key === opened.key && rotated.offset >= from && rotated.offset < opened.stat.size &&
+              (!rotated.anchor || hash(await readAt(opened.file, rotated.offset - ANCHOR_BYTES, ANCHOR_BYTES)) === rotated.anchor)) {
+            await readEvents(opened.file, opened.key, rotated.offset, opened.stat.size, {
+              replayUntil: opened.key === historyKey ? historyEnd : -1, truncated: Boolean(rotated.skipping) })
+          }
           await readEvents(opened.file, opened.key, from, opened.stat.size, { metadataOnly: true, truncated: from > 0 })
         } catch (error) {
           if (error?.code !== 'ENOENT') throw error
         } finally { await opened?.file.close() }
       }
+      let titleScanDone = false
       async function poll() {
         if (stoppedNow()) return
         let opened
@@ -237,12 +269,19 @@ export function createDuMateAdapter({ logDirectory = LOG_ROOT, intervalMs = 1000
             const anchor = await readAt(file, before.offset - ANCHOR_BYTES, ANCHOR_BYTES)
             reset = hash(anchor) !== before.anchor
           }
+          if (reset && before?.key === key) { lineage.clear(); lineageAt.clear(); marker.clear(); titles.clear() }
+          // A status-only subscription may already be at EOF when the user grants titles.
+          // Warm only metadata up to the existing cursor; never replay lifecycle events.
+          const newlyGranted = !titleScanDone && ctx.titlesEnabled?.() === true
+          if (reset || initial || newlyGranted) await backfill(!initial && before?.key !== key ? before : undefined)
           if (reset && !initial) { historyKey = undefined; historyEnd = undefined }
-          if (reset && before?.key === key) { lineage.clear(); marker.clear() }
-          if (reset || initial) await backfill()
-          if (initial && resume && !reset && before.offset > 0) {
+          if (((initial && resume) || newlyGranted) && !reset && before.offset > 0) {
             const from = Math.max(0, before.offset - HIST_BYTES)
             await readEvents(file, key, from, before.offset, { metadataOnly: true, truncated: from > 0 })
+          }
+          if (newlyGranted && !stoppedNow() && ctx.titlesEnabled?.()) {
+            titleScanDone = true
+            for (const [id, entry] of titles) ctx.updateTitle?.(id, entry.title)
           }
           const from = reset ? Math.max(0, stat.size - HIST_BYTES) : before.offset
           const to = reset ? stat.size : Math.min(stat.size, from + LIVE_BYTES)

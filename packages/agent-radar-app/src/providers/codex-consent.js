@@ -68,13 +68,49 @@ function parseNotify(line) {
   return argv
 }
 
-export function notifyChange(bytes, wake, node, revoke = false) {
+// A different notifier can move our command out of its comment block and
+// serialize the entire original argv into a single argument. Only recognize
+// that shape for read-only polling: never execute, unwrap or rewrite it. Check
+// a synthetic copy with the same strict ownership rules as a normal installation.
+export function hasWrappedNotify(bytes, wake, node, installedNode) {
+  if (!installedNode || !bytes) return false
+  try {
+    const lines = bytes.toString('utf8').match(/[^\n]*\n|[^\n]+$/gu) ?? []
+    const body = (line) => line?.replace(/\r?\n$/u, '')
+    const i = lines.findIndex(line => body(line) === BEGIN)
+    if (i < 0 || !body(lines[i + 1])?.startsWith(ORIGINAL) || body(lines[i + 2]) !== END) return false
+    const outer = lines.findIndex(line => /^\s*notify\s*=/u.test(line))
+    if (outer <= i + 2 || lines.slice(0, outer).some(line => /^\s*\[/u.test(line))) return false
+    const argv = parseNotify(body(lines[outer]))
+    const embedded = argv.filter(value => value.includes(MARKER))
+    if (embedded.length !== 1 || argv[0] === embedded[0]) return false
+    const inner = JSON.parse(embedded[0])
+    if (!Array.isArray(inner) || inner[3] !== MARKER || !inner.every(v => typeof v === 'string')) return false
+    lines.splice(outer, 1)
+    const eol = lines[i].endsWith('\r\n') ? '\r\n' : '\n'
+    lines.splice(i + 2, 0, `notify = ${JSON.stringify(inner)}${eol}`)
+    return notifyChange(Buffer.from(lines.join('')), wake, node, false, installedNode) === null
+  } catch { return false }
+}
+
+export function notifyChange(bytes, wake, node, revoke = false, installedNode) {
   // Reject non-UTF-8 before any rewrite, preserving the supplied bytes on failure.
   const text = bytes?.toString('utf8') ?? ''
   if (bytes && !Buffer.from(text).equals(bytes)) fail('UNSUPPORTED')
   const { lines, found, original, own } = inspect(text)
-  const generated = render(original ?? [], wake, node)
+  let generated = render(original ?? [], wake, node)
   if (own) {
+    // The bundled Node path is only an -x guard; the script never runs it. A
+    // moved app can still poll rollouts even if the old wake guard is absent.
+    // Only a recorded owner may recognize a previous local build or install.
+    if (installedNode && own.generated !== generated) {
+      let argv
+      try { argv = JSON.parse(own.generated.slice('notify = '.length)) } catch { fail() }
+      const priorNode = argv?.[5]
+      if (typeof priorNode !== 'string' || (priorNode !== installedNode &&
+          !/^\/private\/tmp\/agent-radar-local\.[a-zA-Z0-9]{8}\/Agent Radar - LOCAL UNSIGNED\.app\/Contents\/Resources\/node\/bin\/node$/u.test(priorNode))) fail()
+      generated = render(original ?? [], wake, priorNode)
+    }
     const eol = own.lineEnding
     const prefix = `${BEGIN}${eol}${ORIGINAL}${own.flag}${own.prior}${eol}${generated}${eol}${END}${eol}`
     if (own.generated !== generated || lines.slice(own.i, own.i + 4).join('') !== prefix) fail()

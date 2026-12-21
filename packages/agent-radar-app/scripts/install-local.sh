@@ -53,10 +53,11 @@ app_is_ours() {
 }
 
 write_receipt() {
-  local created_dest=$1
+  local created_dest=$1 tmp="${receipt}.tmp.$$"
   printf '{"version":1,"app":"%s","bundleId":"%s","createdDest":%s,"source":"packages/agent-radar-app/scripts/install-local.sh"}\n' \
-    "${app_name}" "${bundle_id}" "${created_dest}" > "${receipt}" ||
+    "${app_name}" "${bundle_id}" "${created_dest}" > "${tmp}" ||
     die "无法写入安装 receipt：${receipt}"
+  mv -f "${tmp}" "${receipt}" || die "无法原子更新安装 receipt：${receipt}"
 }
 
 print_launch() {
@@ -81,6 +82,9 @@ if [[ -e "${target}" && ${force} -eq 0 ]]; then
     exit 0
   fi
   die "目标已存在但不是本项目的 Agent Radar：${target}；请移走或换 --dest"
+fi
+if [[ -e "${target}" ]]; then
+  app_is_ours "${target}" || die "拒绝覆盖非本项目 App：${target}"
 fi
 
 command -v xcode-select >/dev/null 2>&1 || die "找不到 xcode-select。请先安装 Command Line Tools：xcode-select --install"
@@ -120,7 +124,24 @@ created_dest=false
 [[ -d "${dest}" ]] || created_dest=true
 mkdir -p "${dest}" || die "无法创建安装目录: ${dest}"
 staging="${dest}/.agent-radar-staging.$$"
-cleanup() { rm -rf "${staging}"; }
+old="${dest}/.agent-radar-old.$$"
+install_swapped=0
+cleanup() {
+  status=$?
+  trap - EXIT
+  rm -rf "${staging}"
+  rm -f "${receipt}.tmp.$$"
+  if [[ ${status} -ne 0 && ${install_swapped} -eq 1 ]]; then
+    rm -rf "${target}"
+    if [[ -e "${old}" ]]; then
+      mv "${old}" "${target}" || warn "自动回滚失败；旧 App 保留在 ${old}"
+    fi
+  elif [[ ${status} -eq 0 ]]; then
+    rm -rf "${old}"
+  fi
+  if [[ ${status} -ne 0 && "${created_dest:-false}" == true ]]; then rmdir "${dest}" 2>/dev/null || true; fi
+  exit "${status}"
+}
 trap cleanup EXIT
 build_log=$(mktemp "${TMPDIR:-/tmp}/agent-radar-install.XXXXXX")
 
@@ -143,14 +164,17 @@ if [[ -e "${target}" ]]; then
   if command -v pgrep >/dev/null 2>&1 && pgrep -f "${target}/Contents/MacOS/AgentRadar" >/dev/null 2>&1; then
     die "App 正在运行，无法替换。请先退出菜单栏中的 Agent Radar，再重跑或加 --force"
   fi
-  old="${dest}/.agent-radar-old.$$"
   mv "${target}" "${old}"
-  mv "${staging}" "${target}"
-  rm -rf "${old}"
+  if ! mv "${staging}" "${target}"; then
+    mv "${old}" "${target}" || warn "恢复旧 App 失败；旧 App 保留在 ${old}"
+    die "无法将暂存 App 安装到目标目录：${target}"
+  fi
 else
   mv "${staging}" "${target}"
 fi
+install_swapped=1
 write_receipt "${created_dest}"
+install_swapped=0
 
 info "已安装：${target}"
 info "构建产物：${built}"

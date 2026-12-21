@@ -1,0 +1,9 @@
+{
+  "name": "@local/dsh-radar-connector",
+  "version": "0.1.4",
+  "type": "module",
+  "description": "Agent Radar 本机会话定位与团队进度连接器",
+  "exports": { ".": "./index.js", "./client": "./client.js" },
+  "files": ["index.js", "client.js", "cordis.patch.yml"],
+  "dsh": { "manifestVersion": 1, "bundle": { "patch": "./cordis.patch.yml" }, "client": { "platform": "web", "immediately": true, "inject": ["sessions", "uiWorkspace", "layout"] } }
+}

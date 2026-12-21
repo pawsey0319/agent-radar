@@ -41,4 +41,5 @@ export function projectionFixture() {
 }
 
 export const rootFixture = { sessionId: 'fixture-root', ts: 1, kind: 'session', state: 'running' }
+export const clickTarget = ({ id, instanceId = null, turnKey = null }) => ({ id, instanceId, turnKey })
 export const select = (rows, src, allow = true) => ({ src, allow, planId: rows.find((row) => row.src === src)?.plan?.planId })

@@ -10,6 +10,7 @@ export { fileConsentStore, memoryConsentStore } from './consent-store.js'
 
 const boundedActions = new Set(['open', 'resume'])
 const READY_STATES = new Set(['connected'])
+const TITLE_SOURCES = new Set(['claude-desktop', 'dumate'])
 const RETRYABLE = new Set(['OFFLINE', 'TIMEOUT'])
 const RETRY_MAX_ATTEMPTS = 12
 const retryDelay = attempt => Math.min(30_000, 1000 * 2 ** attempt)
@@ -24,6 +25,19 @@ function unionContributions(a, b) {
 }
 const needsCleanup = (record) => ['revoking', 'pending'].includes(record?.status)
 
+// Only the click owner can supply this target. Missing is not a wildcard:
+// even a row without an instance or turn must carry the two explicit nulls.
+function clickTarget(expected) {
+  if (!expected || typeof expected !== 'object' || Array.isArray(expected) || Object.keys(expected).length !== 3 ||
+      !['id', 'instanceId', 'turnKey'].every(key => Object.hasOwn(expected, key))) throw contractError('ACTION_UNAVAILABLE')
+  const { id, instanceId, turnKey } = expected
+  const valid = value => text(value, 1024) && value === value.trim() && !/[\u0000-\u001f\u007f-\u009f]/u.test(value)
+  if (!valid(id) || !(instanceId === null || valid(instanceId)) || !(turnKey === null || valid(turnKey))) {
+    throw contractError('ACTION_UNAVAILABLE')
+  }
+  return Object.freeze({ id, instanceId, turnKey })
+}
+
 /** Standalone composition boundary; no adapter, DSH, UI, or legacy reducer is imported here. */
 export function createRuntime({ adapters = [], projection = unavailableProjection, store = memoryConsentStore(),
   onDiagnostics = () => {}, onFeed = () => {}, onNotifications = () => {}, timeoutMs = 5000,
@@ -33,7 +47,7 @@ export function createRuntime({ adapters = [], projection = unavailableProjectio
   }
   const slots = new Map(SOURCES.map((src) => [src, {
     src, label: SOURCE_LABELS[src], state: 'detected', reason: 'NOT_CHECKED', actions: [],
-    queue: Promise.resolve(), retries: 0, retryEpoch: 0, revocations: 0,
+    queue: Promise.resolve(), retries: 0, retryEpoch: 0, revocations: 0, coverageReason: undefined,
   }]))
   for (const adapter of adapters) {
     const slot = slots.get(adapter?.id)
@@ -54,6 +68,7 @@ export function createRuntime({ adapters = [], projection = unavailableProjectio
   const publish = () => offer(onDiagnostics, diagnostics())
   const publishFeed = () => {
     offer(onFeed, feed())
+    if (stopping) return // Unlinking one reader must not flush another reader's backlog on shutdown.
     try {
       const notices = projection.drainNotifications?.()
       if (Array.isArray(notices) && notices.length) offer(onNotifications, structuredClone(notices))
@@ -63,9 +78,14 @@ export function createRuntime({ adapters = [], projection = unavailableProjectio
     const releasing = !slot.subscription && (slot.inFlightSubscription || slot.inFlightDisposal)
     const cleanupReason = slot.cleanupReason ?? slot.unsubscribeReason ?? ((needsCleanup(slot.record) || releasing) ? 'CONFLICT' : undefined)
     return structuredClone({ src: slot.src, label: slot.label, state: slot.state, reason: slot.reason,
+      ...(slot.coverageReason ? { coverage: { completeness: 'partial', reason: slot.coverageReason } } : {}),
       version: slot.detection?.version, running: slot.detection?.running, authorized: slot.record?.status === 'active' && !slot.cleanupReason,
       revokePending: Boolean(cleanupReason), cleanupReason,
-      actions: slot.actions, plan: slot.preview?.plan })
+      actions: slot.actions, plan: slot.preview?.plan,
+      ...(slot.subscription?.ready && slot.titlePlan ? { titlesEnabled: slot.subscription.titlesEnabled === true } : {}),
+      ...(slot.subscription?.ready && slot.navigationPlan ? { navigationEnabled: slot.subscription.navigationEnabled === true } : {}),
+      ...(slot.src === 'dsh' ? { completionAvailable: Boolean(slot.subscription?.ready && slot.completionPlan),
+        completionEnabled: Boolean(slot.subscription?.ready && slot.completionEnabled) } : {}) })
   }
   function diagnostics() { return Array.from(slots.values(), diagnostic) }
   function feed() {
@@ -99,7 +119,10 @@ export function createRuntime({ adapters = [], projection = unavailableProjectio
     if (mutates && slot.inFlightWrite) throw contractError('CONFLICT')
     if (inspects && slot.inFlightInspection) throw contractError('TIMEOUT')
     const retryEpoch = slot.retryEpoch
+    const owner = slot.record?.status === 'pending' ? slot.record.previous : slot.record
     const ctx = Object.freeze({ signal, src: slot.src, phase,
+      ...(phase === 'subscribe' && slot.src === 'codex' ? { approvedPlan: structuredClone(slot.preview?.plan) } : {}),
+      ...(['plan', 'apply', 'subscribe', 'revoke'].includes(phase) ? { owned: structuredClone(owner?.contribs ?? []) } : {}),
       detection: slot.detection && Object.freeze({ ...slot.detection }), disconnect })
     const abort = () => rejectAbort(signal.reason ?? contractError('STOPPED'))
     let rejectAbort
@@ -253,6 +276,16 @@ export function createRuntime({ adapters = [], projection = unavailableProjectio
   function verifyGrant(slot, plan) {
     const { scope } = slot.record
     if (scope.version !== slot.detection.version) throw contractError('VERSION_CHANGED')
+    // These two read-only providers can still observe status under the exact
+    // former plan. Keep that plan visible until an explicit reconnect.
+    const legacyTitlePlan = slot.adapter.legacyTitlePlan ?? slot.adapter.legacyPlan
+    if (TITLE_SOURCES.has(slot.src) && legacyTitlePlan) {
+      const legacy = planOf(slot.src, legacyTitlePlan(), scope.version)
+      if (isDeepStrictEqual(scope, { ...scopeOf(legacy), version: scope.version })) {
+        slot.preview = { ...slot.preview, plan: legacy, fullPlan: plan, statusOnly: true }
+        return
+      }
+    }
     if (plan.writes.length || !coveredBy(plan, scope) || !sameEntries(plan.reads, scope.reads) ||
         !sameEntries(plan.dialogs, scope.dialogs) || !sameEntries(plan.risks, scope.risks)) throw contractError('NOT_AUTHORIZED')
   }
@@ -270,12 +303,15 @@ export function createRuntime({ adapters = [], projection = unavailableProjectio
     slot.preview = { plan, until: now() + planTtlMs }
     return plan
   }
-  function sourceLink(slot, connected) {
-    try { projection.setSourceConnected(slot.src, connected) } catch { throw contractError('PROJECTION_ERROR') }
-    publishFeed()
+  function sourceLink(slot, connected, publishNow = true) {
+    try { projection.setSourceConnected(slot.src, connected, { revoked: !connected && slot.revocations > 0 }) }
+    catch { throw contractError('PROJECTION_ERROR') }
+    if (slot.subscription) slot.subscription.linked = connected
+    if (slot.src === 'workbuddy' && slot.coverageReason) { slot.coverageReason = undefined; publish() }
+    if (publishNow) publishFeed()
   }
   function acceptEvent(slot, subscription, raw, metadata = {}) {
-    if (subscription !== slot.subscription || subscription.controller.signal.aborted || stopping) return false
+    if (subscription !== slot.subscription || subscription.controller.signal.aborted || stopping || slot.revocations) return false
     if (!raw || !text(raw.sessionId, 512) || (raw.src !== undefined && raw.src !== slot.src) ||
         !Number.isFinite(raw.ts) || !text(raw.kind, 128) || !text(raw.state, 128)) return false
     if (metadata?.replay !== true && metadata?.replay !== false) return false
@@ -294,10 +330,31 @@ export function createRuntime({ adapters = [], projection = unavailableProjectio
       return true
     } catch { return false }
   }
+  // Only the DSH file adapter has an authoritative, bounded root set. Stage the
+  // latest set (including []) until commit. A revoked subscription can never publish.
+  function acceptRoots(slot, sub, events, { replay, cursor, finished, trackMissing }) {
+    if (slot.src !== 'dsh' || sub !== slot.subscription || sub.controller.signal.aborted || stopping || slot.revocations ||
+        cursor?.transport !== 'active-roots-v1' || !Number.isSafeInteger(cursor.snapshot) || typeof replay !== 'boolean' ||
+        !Array.isArray(events) || events.length > 256 || typeof projection.replaceDshRoots !== 'function') return false
+    const historical = replay || (sub.resuming && (!sub.ready || cursor.snapshot <= sub.liveAfter))
+    if (!sub.ready) {
+      sub.pendingRoots = structuredClone([events, { cursor, replay: historical }])
+      return true
+    }
+    const confirmed = !historical && slot.completionEnabled ? { finished, trackMissing } : {}
+    if (!projection.replaceDshRoots(events, { snapshot: cursor.snapshot, replay: historical, ...confirmed })) return false
+    slot.cursor = structuredClone(cursor)
+    publishFeed()
+    return true
+  }
   async function detach(slot) {
     const subscription = slot.subscription
     if (!subscription) return
     slot.subscription = undefined
+    slot.titlePlan = slot.titleTicket = undefined
+    slot.navigationPlan = slot.navigationTicket = undefined
+    slot.completionPlan = slot.completionPreview = undefined
+    slot.completionEnabled = false
     subscription.controller.abort(contractError('STOPPED'))
     subscription.pending.length = 0
     try { if (subscription.linked) sourceLink(slot, false) } finally { await subscription.dispose?.() }
@@ -309,7 +366,7 @@ export function createRuntime({ adapters = [], projection = unavailableProjectio
     const controller = new AbortController()
     // Existing scopes may resume their cursor, but a gap backlog stays historical even if
     // an adapter marks it live. Fresh post-subscribe observations still govern activity.
-    const subscription = { controller, ready: false, pending: [], resuming, liveAfter: now() }
+    const subscription = { controller, ready: false, pending: [], resuming, liveAfter: now(), titlesAuthorizedAt: undefined }
     subscription.dispose = async () => {
       if (!unsubscribe || disposed) return
       disposed = true
@@ -332,8 +389,14 @@ export function createRuntime({ adapters = [], projection = unavailableProjectio
       if (slot.subscription !== subscription) return
       const reason = reasonFor({ code })
       const token = slot.retryEpoch
-      // Queue cleanup behind attach. Fence stale emissions immediately.
+      // Disposal is serialized behind attach, but a different source can publish
+      // synchronously before that turn. Invalidate our queued notices now.
+      if (subscription.linked) {
+        try { sourceLink(slot, false) } catch { /* detach retries an unsuccessful unlink */ }
+      }
+      if (slot.src === 'workbuddy' && slot.coverageReason) { slot.coverageReason = undefined; publish() }
       controller.abort(contractError(reason))
+      slot.invocation?.abort(contractError(reason))
       void serial(slot, async () => {
         // A preparatory attach may already have failed and rolled back before this runs.
         if (slot.subscription !== subscription) return
@@ -348,8 +411,61 @@ export function createRuntime({ adapters = [], projection = unavailableProjectio
       const token = slot.retryEpoch
       await run(slot, 'subscribe', async (ctx) => {
         const actual = Promise.resolve().then(async () => {
+          const live = () => slot.subscription === subscription && subscription.ready && !slot.revocations &&
+            !controller.signal.aborted && !stopping
+          let context = ctx
+          context = Object.freeze({ ...context,
+            markPartialCoverage: reason => {
+              if (slot.subscription !== subscription || !subscription || controller.signal.aborted || slot.revocations || stopping ||
+                  slot.src !== 'claude-code' || reason !== 'RESOURCE_LIMIT') return false
+              if (slot.coverageReason !== reason) { slot.coverageReason = reason; publish() }
+              return true
+            },
+            legacyTitlesOnly: () => live() && subscription.legacyTitlesOnly === true,
+            observeProcess: observation => {
+              if (!live() || subscription.legacyTitlesOnly ||
+                  !(subscription.titlesEnabled === true || subscription.navigationEnabled === true || slot.completionEnabled === true ||
+                    subscription.processEvidenceEnabled || (slot.src === 'dsh' && slot.adapter.processEvidenceEnabled?.() === true)) ||
+                  typeof projection.observeProcess !== 'function') return false
+              let accepted
+              try { accepted = projection.observeProcess({ ...structuredClone(observation), src: slot.src }) } catch { return false }
+              if (accepted) offer(onFeed, feed())
+              return accepted
+            },
+            observeSelection: observation => {
+              if (!live() || !observation ||
+                  !(subscription.titlesEnabled === true || subscription.navigationEnabled === true || slot.completionEnabled === true) ||
+                  typeof projection.observeSelection !== 'function') return false
+              let accepted
+              try { accepted = projection.observeSelection({ ...structuredClone(observation), src: slot.src }) } catch { return false }
+              if (accepted) offer(onFeed, feed())
+              return accepted
+            } })
+          if (slot.src === 'dsh') context = Object.freeze({ ...context,
+            navigationEnabled: () => live() && subscription.navigationEnabled === true,
+            completionsEnabled: () => live() && slot.completionEnabled === true,
+            replaceActiveRoots: (events, metadata) => acceptRoots(slot, subscription, events, metadata) })
+          if (slot.src === 'workbuddy') context = Object.freeze({ ...context,
+            replaceWorkBuddyRoots: (rows, observedAt, coverage) => {
+              const validCoverage = coverage === undefined ||
+                (coverage?.completeness === 'complete' && coverage.reason === undefined) ||
+                (coverage?.completeness === 'partial' && ['WORKBUDDY_CAPACITY', 'WORKBUDDY_UNAVAILABLE'].includes(coverage.reason))
+              if (!live() || !subscription.titlesEnabled || !validCoverage ||
+                  !projection.replaceWorkBuddyRoots?.(rows, { observedAt, coverage })) return false
+              const reason = coverage?.completeness === 'partial' ? coverage.reason : undefined
+              if (slot.coverageReason !== reason) { slot.coverageReason = reason; publish() }
+              publishFeed()
+              return true
+            }, titlesAuthorizedAt: () => live() && subscription.titlesEnabled ? subscription.titlesAuthorizedAt : undefined })
+          if (TITLE_SOURCES.has(slot.src) || slot.adapter.titlePlan) context = Object.freeze({ ...context,
+            titlesEnabled: () => live() && subscription.titlesEnabled === true,
+            updateTitle: (sessionId, value) => {
+              if (!live() || !subscription.titlesEnabled || !projection.updateTitle?.(slot.src, sessionId, value)) return false
+              offer(onFeed, feed())
+              return true
+            } })
           const result = await slot.adapter.subscribe(keepCursor ? structuredClone(slot.cursor) : undefined, (event, metadata) =>
-            acceptEvent(slot, subscription, event, metadata), ctx)
+            acceptEvent(slot, subscription, event, metadata), context)
           if (typeof result?.unsubscribe !== 'function') throw contractError('INVALID_SUBSCRIPTION')
           unsubscribe = result.unsubscribe.bind(result)
           if (controller.signal.aborted) await subscription.dispose()
@@ -369,11 +485,42 @@ export function createRuntime({ adapters = [], projection = unavailableProjectio
       if (stopping || slot.revocations) throw contractError('STOPPED')
       // No external Core state, cursor, or notification before the authorization commit.
       commit()
+      const processEvidenceRisk = slot.adapter.processEvidenceRisk?.()
+      subscription.processEvidenceEnabled = slot.src === 'claude-code' && typeof processEvidenceRisk === 'string' &&
+        slot.record?.status === 'active' && slot.record.scope?.risks?.includes(processEvidenceRisk) === true
+      if (TITLE_SOURCES.has(slot.src) && !slot.preview.statusOnly && slot.record?.status === 'active') {
+        const expected = scopeOf(slot.preview.plan)
+        if (slot.detection.version) expected.version = slot.detection.version
+        subscription.titlesEnabled = isDeepStrictEqual(slot.record.scope, expected)
+      }
+      subscription.legacyTitlesOnly = Boolean(slot.preview.statusOnly)
+      if (slot.adapter.titlePlan) {
+        const extra = slot.adapter.titlePlan()
+        if (extra) {
+          slot.titlePlan = planOf(slot.src, extra, slot.detection.version)
+          subscription.titlesEnabled = isDeepStrictEqual(slot.record?.scope?.titles, slot.titlePlan)
+          if (subscription.titlesEnabled) subscription.titlesAuthorizedAt = subscription.liveAfter
+        }
+      } else if (TITLE_SOURCES.has(slot.src)) slot.titlePlan = slot.preview.fullPlan ?? slot.preview.plan
+      if (slot.src === 'dsh' && slot.adapter.navigationPlan) {
+        const extra = slot.adapter.navigationPlan()
+        slot.navigationPlan = extra ? planOf('dsh', extra, slot.detection.version) : undefined
+        subscription.navigationEnabled = Boolean(slot.navigationPlan && isDeepStrictEqual(slot.record?.scope?.navigation, slot.navigationPlan))
+      }
+      if (slot.src === 'dsh' && slot.adapter.completionPlan) {
+        const extra = slot.adapter.completionPlan()
+        slot.completionPlan = extra ? planOf('dsh', extra, slot.detection.version) : undefined
+        slot.completionEnabled = Boolean(slot.completionPlan && isDeepStrictEqual(slot.record?.scope?.completion, slot.completionPlan))
+      }
       cancelRetry(slot, { reset: true })
-      subscription.linked = true
-      sourceLink(slot, true)
+      // A staged complete snapshot publishes once, after replacing the old set.
+      sourceLink(slot, true, !subscription.pendingRoots)
       slot.actions = Array.isArray(raw) ? ACTIONS.filter((action) => boundedActions.has(action) && raw.includes(action)) : []
       subscription.ready = true
+      if (subscription.pendingRoots) {
+        if (!acceptRoots(slot, subscription, ...subscription.pendingRoots)) throw contractError('PROJECTION_ERROR')
+        subscription.pendingRoots = undefined
+      }
       state(slot, 'connected', null)
       for (const [event, metadata] of subscription.pending) acceptEvent(slot, subscription, event, metadata)
       subscription.pending.length = 0
@@ -430,6 +577,30 @@ export function createRuntime({ adapters = [], projection = unavailableProjectio
     guard()
     return Promise.all(Array.from(slots.values(), (slot) => serial(slot, () => scan(slot, true))))
   }
+  function titlePreview(src) {
+    guard()
+    const slot = legal(src), sub = slot.subscription, plan = slot.titlePlan
+    if (!sub?.ready || sub.controller.signal.aborted || slot.revocations || !plan || sub.titlesEnabled ||
+        plan.writes.length || plan.dialogs.length) throw contractError('ACTION_UNAVAILABLE')
+    slot.titleTicket = { sub, until: now() + planTtlMs }
+    return structuredClone(plan)
+  }
+  function dshCompletionPreview() {
+    guard()
+    const slot = legal('dsh'), sub = slot.subscription
+    if (!sub?.ready || sub.controller.signal.aborted || slot.revocations || !slot.completionPlan || slot.completionEnabled) {
+      throw contractError('ACTION_UNAVAILABLE')
+    }
+    slot.completionPreview = { sub, until: now() + planTtlMs }
+    return structuredClone(slot.completionPlan)
+  }
+  function dshNavigationPreview() {
+    guard()
+    const slot = legal('dsh'), sub = slot.subscription
+    if (!sub?.ready || sub.controller.signal.aborted || slot.revocations || !slot.navigationPlan || sub.navigationEnabled) throw contractError('ACTION_UNAVAILABLE')
+    slot.navigationTicket = { sub, until: now() + planTtlMs }
+    return structuredClone(slot.navigationPlan)
+  }
   async function connect(selections) {
     guard()
     if (!Array.isArray(selections) || selections.length > SOURCES.length || selections.some((s) =>
@@ -440,11 +611,56 @@ export function createRuntime({ adapters = [], projection = unavailableProjectio
     // Include all source rows. Omitting or declining one source is not a write or silent revocation.
     return Promise.all(Array.from(slots.values(), (slot) => {
       const selection = requested.find(({ src }) => src === slot.src)
+      if (selection?.allow === false) slot.titleTicket = undefined
+      if (selection?.allow === false) slot.navigationTicket = undefined
+      if (selection?.allow === false && slot.completionPlan?.planId === selection.planId) slot.completionPreview = undefined
       return !selection?.allow ? diagnostic(slot) : serial(slot, async () => {
         try {
           if (storageError || slot.storageError) throw contractError('STORAGE_ERROR')
           if (needsCleanup(slot.record) || slot.cleanupReason || slot.inFlightSubscription || slot.inFlightDisposal) {
             throw contractError(slot.cleanupReason ?? 'CONFLICT')
+          }
+          const titles = slot.titlePlan && selection.planId === slot.titlePlan.planId && !slot.subscription?.titlesEnabled
+          const navigation = slot.navigationPlan && selection.planId === slot.navigationPlan.planId
+          if (navigation || titles || (slot.src === 'dsh' && slot.completionPlan && selection.planId === slot.completionPlan.planId)) {
+            const ticket = navigation ? slot.navigationTicket : titles ? slot.titleTicket : slot.completionPreview
+            if (navigation) slot.navigationTicket = undefined
+            else if (titles) slot.titleTicket = undefined
+            else slot.completionPreview = undefined
+            if (!ticket || ticket.until <= now() || ticket.sub !== slot.subscription || !ticket.sub.ready ||
+                ticket.sub.controller.signal.aborted || slot.revocations || slot.record?.status !== 'active') {
+              return { ...diagnostic(slot), reason: 'PLAN_EXPIRED' }
+            }
+            // Persist only this additive grant. Neither the active subscription nor
+            // the approved activity scope is replaced on denial or expiry.
+            const updated = structuredClone(slot.record)
+            if (navigation) updated.scope.navigation = structuredClone(slot.navigationPlan)
+            else if (!titles) updated.scope.completion = structuredClone(slot.completionPlan)
+            else if (slot.adapter.titlePlan) updated.scope.titles = structuredClone(slot.titlePlan)
+            else updated.scope = { ...scopeOf(slot.titlePlan), version: slot.detection.version }
+            const fence = { status: 'pending', contribs: [], previous: slot.record }
+            try {
+              checkpoint(slot, fence)
+              put(slot, updated)
+              checkpoint(slot, null)
+            } catch {
+              // A failed save can still have replaced the file. Restore the old
+              // read-only scope before removing the separate recovery fence.
+              try { await rollback(slot, fence) } catch {
+                // The recovery fence stays on disk. Do not keep a live reader
+                // attached to a pending record, including during cleanup.
+                try { await detach(slot) } finally { state(slot, 'detected', 'STORAGE_ERROR') }
+              }
+              return { ...diagnostic(slot), reason: 'STORAGE_ERROR' }
+            }
+            if (navigation) ticket.sub.navigationEnabled = true
+            else if (titles) {
+              ticket.sub.titlesEnabled = true
+              ticket.sub.titlesAuthorizedAt = now()
+            }
+            else slot.completionEnabled = true
+            publish()
+            return diagnostic(slot)
           }
           const prior = slot.preview
           if (!prior || prior.until <= now() || prior.plan.planId !== selection.planId) throw contractError('PLAN_EXPIRED')
@@ -496,7 +712,16 @@ export function createRuntime({ adapters = [], projection = unavailableProjectio
     guard()
     const slot = legal(src)
     slot.revocations++
+    slot.invocation?.abort(contractError('NOT_AUTHORIZED'))
     cancelRetry(slot, { reset: true, abort: true })
+    // Fence the queue before another source drains it, even if the reader
+    // already detached or storage/adapter cleanup will have to be retried.
+    try {
+      sourceLink(slot, false)
+    } catch (error) {
+      slot.revocations--
+      throw error
+    }
     return serial(slot, async () => {
       try {
         if (storageError || slot.storageError) throw contractError('STORAGE_ERROR')
@@ -518,21 +743,48 @@ export function createRuntime({ adapters = [], projection = unavailableProjectio
         try { put(slot, { status: 'revoking', contribs }) } finally { await detach(slot) }
         await run(slot, 'revoke', (ctx) => slot.adapter.revoke(structuredClone(contribs), ctx))
         put(slot, null)
+        slot.coverageReason = undefined
         state(slot, slot.detection?.running === false ? 'not-running' : 'detected', 'NOT_AUTHORIZED')
         return diagnostic(slot)
       } catch (error) { return failed(slot, error) }
     }).finally(() => { slot.revocations-- })
   }
-  async function invoke(src, action, ref) {
+  async function invoke(src, action, ref, expected) {
     guard()
     const slot = legal(src)
-    return serial(slot, async () => {
+    const target = clickTarget(expected)
+    const subscription = slot.subscription
+    function checkTarget() {
       if (!slot.subscription?.ready || slot.subscription.controller.signal.aborted) throw contractError('NOT_CONNECTED')
-      if (!boundedActions.has(action) || !slot.actions.includes(action) || !text(ref, 1024) || !feed()?.items?.some?.((item) =>
-        item.src === src && item.ref === ref && Array.isArray(item.actions) && item.actions.includes(action))) {
+      if (slot.revocations) throw contractError('NOT_AUTHORIZED')
+      if (slot.subscription !== subscription) throw contractError('CONFLICT')
+      const current = feed()
+      const matches = current?.ok === true && Array.isArray(current.items)
+        ? current.items.filter(item => item?.src === src && item.ref === ref) : []
+      const item = matches[0]
+      if (!boundedActions.has(action) || !slot.actions.includes(action) || !text(ref, 1024) || matches.length !== 1 ||
+          item.status === 'stale' || item.id !== target.id || (item.instanceId ?? null) !== target.instanceId ||
+          (item.turnKey ?? null) !== target.turnKey || !Array.isArray(item.actions) || !item.actions.includes(action)) {
         throw contractError('ACTION_UNAVAILABLE')
       }
-      await run(slot, 'invoke', (ctx) => slot.adapter.invoke(action, ref, ctx))
+    }
+    checkTarget()
+    return serial(slot, async () => {
+      const controller = new AbortController()
+      slot.invocation = controller
+      try {
+        const result = await run(slot, 'invoke', (ctx) => {
+          ctx.signal.throwIfAborted()
+          // run() defers this callback by a microtask. Do not move the final
+          // check above run(), or a feed change can replace the queued target.
+          checkTarget()
+          return slot.adapter.invoke(action, ref, ctx)
+        }, controller)
+        if (src === 'dsh' && action === 'resume' && slot.adapter.navigationPlan) {
+          if (!result?.selected || !Number.isSafeInteger(result.pid) || result.pid <= 0) throw contractError('OUTCOME_UNKNOWN')
+          return { invoked: true, selected: true, pid: result.pid }
+        }
+      } finally { slot.invocation = undefined }
       return { invoked: true }
     })
   }
@@ -549,5 +801,5 @@ export function createRuntime({ adapters = [], projection = unavailableProjectio
     })).then(() => undefined)
     return stopTask
   }
-  return Object.freeze({ start, stop, discover, connect, revoke, diagnostics, feed, invoke })
+  return Object.freeze({ start, stop, discover, connect, revoke, diagnostics, feed, invoke, dshCompletionPreview, dshNavigationPreview, titlePreview })
 }

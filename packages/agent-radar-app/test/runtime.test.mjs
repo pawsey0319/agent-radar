@@ -10,7 +10,7 @@ import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { fileURLToPath } from 'node:url'
 import { createRuntime, contractError, fileConsentStore, SOURCES } from '../src/runtime.js'
-import { projectionFixture, rootFixture, select, sourceFixture } from './fixtures/providers.mjs'
+import { clickTarget, projectionFixture, rootFixture, select, sourceFixture } from './fixtures/providers.mjs'
 
 const row = (r, src) => r.diagnostics().find((d) => d.src === src)
 const approve = async (runtime, sources) => {
@@ -77,9 +77,10 @@ test('passes replay and cursor only from connected source, fences stale callback
   assert.equal(cc.emit(rootFixture, {}), false)
   assert.equal(cc.emit(rootFixture, { replay: true, cursor: 42 }), true)
   assert.deepEqual(projection.events, [[{ ...rootFixture, src: cc.id }, { replay: true }]])
-  await assert.rejects(r.invoke(cc.id, 'approve', rootFixture.sessionId), { code: 'ACTION_UNAVAILABLE' })
-  await assert.rejects(r.invoke(cc.id, 'open', 'another-ref'), { code: 'ACTION_UNAVAILABLE' })
-  assert.deepEqual(await r.invoke(cc.id, 'open', rootFixture.sessionId), { invoked: true })
+  const expected = clickTarget(r.feed().items[0])
+  await assert.rejects(r.invoke(cc.id, 'approve', rootFixture.sessionId, expected), { code: 'ACTION_UNAVAILABLE' })
+  await assert.rejects(r.invoke(cc.id, 'open', 'another-ref', expected), { code: 'ACTION_UNAVAILABLE' })
+  assert.deepEqual(await r.invoke(cc.id, 'open', rootFixture.sessionId, expected), { invoked: true })
   assert.deepEqual(cc.stats.invoked, [['open', rootFixture.sessionId]])
   cc.disconnect('OFFLINE')
   assert.equal(oldEmit(rootFixture, { replay: false }), false)
@@ -89,6 +90,32 @@ test('passes replay and cursor only from connected source, fences stale callback
   assert.deepEqual(projection.links, [[cc.id, true], [cc.id, false], [cc.id, true]])
   await r.stop()
   assert.equal(cc.stats.unsubscribed, 2)
+})
+
+test('ambiguous references and a disconnect during a deferred action never reach native delivery', async (t) => {
+  const adapter = sourceFixture('codex')
+  const projection = projectionFixture()
+  const original = projection.snapshot
+  const r = createRuntime({ adapters: [adapter], projection })
+  t.after(r.stop)
+  await r.connect([select(await r.start(), adapter.id)])
+  adapter.emit(rootFixture, { replay: false })
+  const expected = clickTarget(r.feed().items[0])
+  projection.snapshot = () => {
+    const feed = original()
+    feed.items.push({ ...feed.items[0], id: 'another-root', actions: [] })
+    return feed
+  }
+  await assert.rejects(r.invoke('codex', 'open', rootFixture.sessionId, expected), { code: 'ACTION_UNAVAILABLE' })
+  projection.snapshot = original
+  adapter.invoke = async (action, ref, { signal }) => {
+    adapter.disconnect('OFFLINE')
+    await Promise.resolve()
+    signal.throwIfAborted()
+    adapter.stats.invoked.push([action, ref])
+  }
+  await assert.rejects(r.invoke('codex', 'open', rootFixture.sessionId, expected), { code: 'OFFLINE' })
+  assert.deepEqual(adapter.stats.invoked, [])
 })
 
 test('invalid and failed authorizations are per-source; stop unsubscribes without removing persisted consent', async (t) => {
@@ -374,9 +401,10 @@ test('spawned pipe fixture exposes feed, diagnostics and lifecycle with home-fre
   assert.equal(result.length, 6)
   assert.equal((await ask('feed')).result.items.length, 0)
   assert.equal((await ask('connect', { selections: [select(result, 'claude-code')] })).ok, true)
-  assert.equal((await ask('feed')).result.items[0].src, 'claude-code')
+  const clicked = (await ask('feed')).result.items[0]
+  assert.equal(clicked.src, 'claude-code')
   assert.ok(pushes.some(({ event, data }) => event === 'feed' && data.counts.running === 1))
-  assert.equal((await ask('invoke', { src: 'claude-code', action: 'open', ref: 'fixture-root' })).ok, true)
+  assert.equal((await ask('invoke', { src: 'claude-code', action: 'open', ref: 'fixture-root', expected:clickTarget(clicked) })).ok, true)
   assert.equal((await ask('not-a-method')).code, 'INVALID_REQUEST')
   assert.deepEqual((await ask('stop')).result, { stopped: true })
   assert.deepEqual(await exited, [0, null])

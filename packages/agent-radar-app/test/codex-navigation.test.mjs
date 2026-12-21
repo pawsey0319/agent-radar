@@ -1,4 +1,5 @@
 import test from 'node:test'
+import { clickTarget } from './fixtures/providers.mjs'
 import assert from 'node:assert/strict'
 import { mkdirSync, mkdtempSync, renameSync, rmSync, realpathSync, symlinkSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
@@ -50,7 +51,8 @@ async function fixture(t, options = {}) {
     return connected
   }
   const row = (id) => runtime.feed().items.find(({ ref }) => ref === id)
-  return { Dir, clock, calls, check, adapter, runtime, put, content, filename, connect, row }
+  const invoke = (action, ref) => runtime.invoke('codex', action, ref, clickTarget(row(ref) ?? { id:'absent' }))
+  return { Dir, clock, calls, check, adapter, runtime, put, content, filename, connect, row, invoke }
 }
 
 test('authorized live Codex Desktop roots navigate individually; plain open never sends a URL', async (t) => {
@@ -62,16 +64,16 @@ test('authorized live Codex Desktop roots navigate individually; plain open neve
   await waitFor(() => f.row(A)?.actions.includes('resume') && f.row(B)?.actions.includes('resume'))
   for (const [id, other] of [[A, B], [B, A]]) {
     assert.notEqual(id, other)
-    assert.deepEqual(await f.runtime.invoke('codex', 'resume', id), { invoked: true })
+    assert.deepEqual(await f.invoke('resume', id), { invoked: true })
     assert.deepEqual(f.calls.at(-1), [APP, `codex://threads/${id}`])
   }
-  await f.runtime.invoke('codex', 'open', A)
+  await f.invoke('open', A)
   assert.deepEqual(f.calls, [[APP, `codex://threads/${A}`], [APP, `codex://threads/${B}`], [APP, undefined]])
   for (const ref of [`codex://threads/${A}`, `${A}?prompt=bad`, `${A}/new`, 'new', E]) {
-    await assert.rejects(f.runtime.invoke('codex', 'resume', ref), unavailable)
+    await assert.rejects(f.invoke('resume', ref), unavailable)
   }
   assert.equal((await f.runtime.revoke('codex')).authorized, false)
-  await assert.rejects(f.runtime.invoke('codex', 'resume', A), { code: 'NOT_CONNECTED' })
+  await assert.rejects(f.invoke('resume', A), { code: 'NOT_CONNECTED' })
   assert.equal(f.calls.length, 3)
 })
 
@@ -80,7 +82,7 @@ test('cold history, CLI, child and mismatched filename cannot advertise precisio
   f.put(E, { ts: f.clock.now - 3 })
   await f.connect()
   assert.equal(f.row(E), undefined)
-  await assert.rejects(f.runtime.invoke('codex', 'resume', E), unavailable)
+  await assert.rejects(f.invoke('resume', E), unavailable)
   f.put(A, { source: 'exec' })
   f.put(B, { fileId: D })
   f.put(C, { source: { subagent: { thread_spawn: { parent_thread_id: A } } } })
@@ -88,7 +90,7 @@ test('cold history, CLI, child and mismatched filename cannot advertise precisio
   assert.equal(f.row(C), undefined)
   assert.deepEqual(f.row(A).actions, ['open'])
   assert.deepEqual(f.row(B).actions, ['open'])
-  for (const ref of [A, B, C]) await assert.rejects(f.runtime.invoke('codex', 'resume', ref), unavailable)
+  for (const ref of [A, B, C]) await assert.rejects(f.invoke('resume', ref), unavailable)
   assert.deepEqual(f.calls, [])
 })
 
@@ -99,29 +101,39 @@ test('unverified App only offers open; replacement, signature failure and native
     assert.deepEqual((await f.connect()).actions, ['open'])
     f.put(A); await waitFor(() => f.row(A))
     assert.deepEqual(f.row(A).actions, ['open'])
-    await assert.rejects(f.runtime.invoke('codex', 'resume', A), unavailable)
-    await f.runtime.invoke('codex', 'open', A)
+    await assert.rejects(f.invoke('resume', A), unavailable)
+    await f.invoke('open', A)
     assert.deepEqual(f.calls, [[APP, undefined]])
   })
   await t.test('degrades after attach only by explicit click', async (t) => {
     const f = await fixture(t)
     await f.connect(); f.put(A); await waitFor(() => f.row(A)?.actions.includes('resume'))
     f.check.app = '/Synthetic/Replaced.app'
-    await assert.rejects(f.runtime.invoke('codex', 'resume', A), unavailable)
+    await assert.rejects(f.invoke('resume', A), unavailable)
     f.check.app = APP; f.check.trusted = false
-    await assert.rejects(f.runtime.invoke('codex', 'resume', A), unavailable)
+    await assert.rejects(f.invoke('resume', A), unavailable)
     assert.deepEqual(f.calls, [])
     f.check.trusted = true; f.check.failDelivery = true
-    await assert.rejects(f.runtime.invoke('codex', 'resume', A), unavailable)
+    await assert.rejects(f.invoke('resume', A), unavailable)
     assert.deepEqual(f.calls, [['failed', APP, `codex://threads/${A}`]])
   })
+})
+
+test('revocation during the desktop check fences a pending navigation before native launch', async (t) => {
+  const f = await fixture(t)
+  await f.connect(); f.put(A); await waitFor(() => f.row(A)?.actions.includes('resume'))
+  let revocation
+  f.check.onVerify = () => { revocation = f.runtime.revoke('codex') }
+  await assert.rejects(f.invoke('resume', A), { code: 'NOT_AUTHORIZED' })
+  assert.equal((await revocation).authorized, false)
+  assert.deepEqual(f.calls, [])
 })
 
 test('navigation revalidates after the asynchronous app check', async (t) => {
   const f = await fixture(t)
   await f.connect(); const path = f.put(A); await waitFor(() => f.row(A)?.actions.includes('resume'))
   f.check.onVerify = () => writeFileSync(path, f.content(B))
-  await assert.rejects(f.runtime.invoke('codex', 'resume', A), unavailable)
+  await assert.rejects(f.invoke('resume', A), unavailable)
   assert.deepEqual(f.calls, [])
 })
 
@@ -138,7 +150,7 @@ test('navigation rechecks on-disk evidence against expiry, duplicate, replacemen
     const f = await fixture(t)
     await f.connect(); const file = f.put(A); await waitFor(() => f.row(A)?.actions.includes('resume'))
     attack(f, file)
-    await assert.rejects(f.runtime.invoke('codex', 'resume', A), unavailable)
+    await assert.rejects(f.invoke('resume', A), unavailable)
     assert.deepEqual(f.calls, [])
   })
 })

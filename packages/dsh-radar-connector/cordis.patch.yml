@@ -1,0 +1,3 @@
+- insert:
+    - id: dsh-radar-connector
+      name: '@local/dsh-radar-connector'

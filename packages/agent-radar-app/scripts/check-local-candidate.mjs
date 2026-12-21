@@ -1,12 +1,13 @@
 import assert from 'node:assert/strict'
-import { randomUUID } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import { spawn } from 'node:child_process'
-import { lstat, mkdir, readFile, appendFile, symlink, writeFile, chmod } from 'node:fs/promises'
+import { lstat, mkdir, readFile, appendFile, symlink, writeFile, chmod, rename } from 'node:fs/promises'
 import { once } from 'node:events'
 import { join } from 'node:path'
 import { createInterface } from 'node:readline'
 import { setTimeout as delay } from 'node:timers/promises'
 import { fileURLToPath } from 'node:url'
+import { checkSelection } from './check-local-selection.mjs'
 
 const root = process.argv[2]
 assert.match(root ?? '', /^\/private\/tmp\/agent-radar-local\.[\w]+$/)
@@ -165,9 +166,17 @@ try {
     category: 'file-safety', eventType: 'file-safety.needs-approval', decision: 'info', timestamp: Date.now(),
     sessionId: 'no-root-evidence', toolCallId: 'local-request',
   }) + '\n')
-  await delay(250)
-  assert.equal((await p.rpc('feed')).items.some(it => it.src === 'workbuddy'), false)
-  assert.equal(notices(p).length, 1)
+  await eventually(() => notices(p).some(n => n.src === 'workbuddy'), 'missing explicit WorkBuddy approval')
+  const pendingFeed = await p.rpc('feed')
+  assert.equal(item(pendingFeed, 'workbuddy')?.kind, 'approval')
+  assert.equal(pendingFeed.counts.approvals, 1)
+  assert.equal(pendingFeed.items.some(it => it.src === 'workbuddy' && it.status === 'running'), false)
+  await appendFile(join(wb, `${d.getFullYear()}-${z(d.getMonth() + 1)}-${z(d.getDate())}.jsonl`), JSON.stringify({
+    category: 'file-safety', eventType: 'file-safety.approved', decision: 'approved', timestamp: Date.now(),
+    sessionId: 'no-root-evidence', toolCallId: 'local-request',
+  }) + '\n')
+  await eventually(() => !item(feeds(p).at(-1), 'workbuddy'), 'approval not withdrawn')
+  assert.equal(notices(p).length, 2)
   await p.stop()
   await assert.rejects(lstat(socket), { code: 'ENOENT' })
   const restarted = start()
@@ -184,7 +193,7 @@ try {
   resumed.child.stdin.end()
   assert.deepEqual(await timeout(resumed.exit, 'EOF not graceful'), [0, null])
   await assert.rejects(lstat(socket), { code: 'ENOENT' })
-  console.log('PASS no WorkBuddy root/notice inferred; process lock releases after stop/SIGTERM/crash/EOF; socket cleans on orderly exit')
+  console.log('PASS WorkBuddy pending → cleared, one approval, no inferred root; process lock releases after stop/SIGTERM/crash/EOF; socket cleans on orderly exit')
 
   const legacy = start('legacy')
   const legacyRows = await diagnosticsFor(legacy)
@@ -195,7 +204,56 @@ try {
   assert.equal(feeds(legacy).some(f => item(f, 'claude-desktop')?.status === 'stale'), false)
   assert.equal(item(await legacy.rpc('feed'), 'claude-desktop')?.status, 'stale')
   await legacy.stop()
-  console.log('PASS omitted refresh option unchanged: no timer push, explicit feed observes stale; all checks passed')
+  console.log('PASS omitted refresh option unchanged: no timer push, explicit feed observes stale')
+
+  // The published plugin commits the ledger before the complete snapshot.
+  // Use two identically titled roots, with only one carrying a verified finish.
+  const dir = join(root, 'fixture-hosts/51300'), url = 'http://127.0.0.1:51300'
+  await mkdir(dir, { recursive: true, mode: 0o700 })
+  async function publish(name, body) {
+    const temp = join(dir, randomUUID())
+    await writeFile(temp, JSON.stringify(body), { flag: 'wx', mode: 0o600 })
+    await rename(temp, join(dir, name))
+  }
+  await publish('radar-url.json', { port: 51300, host: '51300', url: url + '/x-radar/radar', updatedAt: Date.now(), standaloneFeed: 'active-roots-v1' })
+  const a = randomUUID(), b = randomUUID()
+  const activity = (roots, ts) => publish('active-roots-v1.json', { ok: true, eventModel: '1.0.0', generatedAt: new Date(ts).toISOString(),
+    dsh: { port: 51300, url }, sources: { sessions: 'sessionController' }, items: roots.map(raw => ({ id: createHash('sha256').update(raw).digest('hex'),
+      kind: 'session', agent: 'dsh', title: '同名任务', status: 'running', runningBy: 'turn' })) })
+  await activity([a, b], Date.now())
+  const linked = start('dsh')
+  const base = await diagnosticsFor(linked)
+  const initial = await linked.rpc('connect', { selections: [selection(base, 'dsh')] })
+  assert.equal(initial.find(r => r.src === 'dsh').completionEnabled, false)
+  const first = feeds(linked).find(f => f.ok)
+  assert.equal(first.counts.running, 2)
+  assert.equal(notices(linked).length, 0)
+  const plan = await linked.rpc('dshCompletionPreview')
+  assert.deepEqual(plan.reads, [join(dir, 'radar-sessions.json')])
+  const enabled = await linked.rpc('connect', { selections: [{ src: 'dsh', planId: plan.planId, allow: true }] })
+  assert.equal(enabled.find(r => r.src === 'dsh').completionEnabled, true)
+  const end = Date.now(), finished = { [a]: end }
+  await publish('radar-sessions.json', { running: { [b]: end }, finished, finishedAt: finished })
+  await activity([b], end)
+  await eventually(() => notices(linked).length, 'missing verified DSH finish')
+  const middle = await linked.rpc('feed')
+  assert.equal(middle.counts.running, 1)
+  assert.equal(middle.counts.doneUnread, 1)
+  assert.equal(notices(linked)[0].target.id, middle.items.find(r => r.status === 'done').id)
+  assert.equal(notices(linked)[0].completion.finishedAt, end)
+  await activity([], end + 1)
+  await eventually(() => feeds(linked).at(-1).counts.running === 0, 'unconfirmed withdrawal still counted')
+  assert.equal(notices(linked).length, 1)
+  assert.ok(linked.output().every(line => !line.includes(a) && !line.includes(b)))
+  await linked.stop()
+  const cold = start('dsh')
+  assert.equal((await diagnosticsFor(cold)).find(r => r.src === 'dsh').completionEnabled, true)
+  assert.deepEqual((await cold.rpc('feed')).items, [])
+  assert.deepEqual(notices(cold), [])
+  assert.equal((await cold.rpc('revoke', { src: 'dsh' })).authorized, false)
+  await cold.stop()
+  console.log('PASS packaged DSH staged publisher: 2→1→0, opt-in, exactly one matched notice, no replay on restart, revoke')
+  await checkSelection({ root, dir, start, diagnosticsFor, selection, feeds, notices, publish, activity, eventually })
 } finally {
   for (const child of children) child.kill('SIGKILL')
 }
