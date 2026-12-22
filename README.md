@@ -54,7 +54,7 @@ ZIP/tarball 副本没有 `.git`，构建证据里的 `Git base` 会写 `unknown`
 
 打开“设置与连接”，点击“检查更新”。应用会连接 GitHub，显示当前版本、最新正式版本和简短更新说明。若正式 Release 包含唯一匹配本机架构的 macOS ZIP 或 DMG，点击“下载更新”会在默认浏览器打开下载链接。检查不会发送会话或授权数据，也不会自动安装、替换应用或重启。
 
-当前通过 [GitHub Releases](https://github.com/pawsey0319/agent-radar/releases) 发布源码。新版本仅含源码时，应用会提示发现新版本，但不会启用“下载更新”；请从该版本的源码重新构建。开发者发布安装包时需使用 `v主版本.次版本.修订号` 标签，并在资产文件名中包含 `mac` 或 `darwin` 以及 `arm64`、`x86_64` 或 `universal`。来源链接和资产名必须对应本仓库的 Release。下载链接检查不能代替签名、公证或文件完整性验证。
+当前通过 [GitHub Releases](https://github.com/pawsey0319/agent-radar/releases) 发布源码。新版本仅含源码时，应用会提示发现新版本，但不会启用“下载更新”；请从该版本的源码重新构建。GitHub API 限流时，应用改用官方发布页确认版本；此时只提供“查看发布页”，不把页面当作已验证的安装包。开发者发布安装包时需使用 `v主版本.次版本.修订号` 标签，并在资产文件名中包含 `mac` 或 `darwin` 以及 `arm64`、`x86_64` 或 `universal`。来源链接和资产名必须对应本仓库的 Release。下载链接检查不能代替签名、公证或文件完整性验证。
 
 ### 它会执行的三条命令
 
@@ -120,7 +120,7 @@ bash packages/agent-radar-app/scripts/uninstall-local.sh
 | `packages/agent-radar-app/scripts/install-local.sh` | `4ba9f1b4049f6256690ccb544948acd206f30414c7118accecbf2eca171edab3` |
 | `packages/agent-radar-app/scripts/uninstall-local.sh` | `588e86b8c13fc4d20de01f69eea885f6591793c0617a95746add21384345d6d4` |
 | `packages/agent-radar-app/scripts/doctor.mjs` | `c47ab7d5b3d39aea8acbeaa23ca0d16fbe24eb99541a6e1643ff2861cb28c038` |
-| `packages/agent-radar-app/scripts/build-local-candidate.sh` | `39d4f944e19cab5d6b37cbd076b042d900f68b7b28aad1b4968a60cd3256b307` |
+| `packages/agent-radar-app/scripts/build-local-candidate.sh` | `e0d465835a7dc6001db89775662f3f50523506108ea34be10735f09da452e266` |
 
 逐字节来源、干净 HOME 实跑与真机复证记录见 [`docs/verification.md`](docs/verification.md)。
 

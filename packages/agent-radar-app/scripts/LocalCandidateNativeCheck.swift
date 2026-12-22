@@ -90,13 +90,26 @@ import Foundation
         var replyToOpen: StandaloneRadarPresentation.Reply?
         var reduceMotion = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
         var fixturePointer = NSPoint(x: primary.visibleFrame.minX, y: primary.visibleFrame.minY)
+        var updateRequests: [URL] = []
         let view = StandaloneRadarPresentation(defaults: prefs,
             onInvoke: { src, action, ref, reply in
                 require(src == "codex" && action == "resume", "app-only actions never send a row ref")
                 navigation.append(ref); settleNavigation = reply
             },
             onOpenSource: { src, reply in sourceRequests.append(src); replyToOpen = reply }, onDiagnostics: {},
-            shouldReduceMotion: { reduceMotion }, pointerLocation: { fixturePointer }, allowsFocusChanges: false)
+            shouldReduceMotion: { reduceMotion }, pointerLocation: { fixturePointer }, allowsFocusChanges: false,
+            updateVersion: "0.16.1", sendUpdateRequest: { request in
+                let url = request.url!
+                updateRequests.append(url)
+                if url == RadarUpdateCheck.endpoint {
+                    return (Data(), HTTPURLResponse(url: url, statusCode: 403, httpVersion: nil,
+                                                   headerFields: ["X-RateLimit-Remaining": "0"])!)
+                }
+                require(url == RadarUpdateCheck.latestPage && request.httpMethod == "HEAD", "fallback target and method")
+                let tag = savedAnchor ? "v0.16.2" : "v0.16.1"
+                return (Data(), HTTPURLResponse(url: url, statusCode: 302, httpVersion: nil,
+                                                headerFields: ["Location": "/pawsey0319/agent-radar/releases/tag/\(tag)"])!)
+            })
         let mixed = StandaloneRadarCapsule(counts: .init(running: 3, approvals: 2, questions: 1, failed: 1, doneUnread: 2),
                                            idle: false, offline: false, hasCompletion: true)
         require(mixed.digit == "3" && mixed.tone == .question && mixed.badges == [.approval, .failed, .done], "mixed states retain running count and all badges")
@@ -122,6 +135,22 @@ import Foundation
         require(Set(settingsButtons.map(\.title)) == Set(["胶囊动效", "声音", "右上角提醒", "专注时段", "隐藏提醒标题", "横向胶囊", "完成", "失败", "待答", "待批", "取消", "连接管理…", "检查更新", "下载更新"]),
                 "settings expose only digital capsule, notifications, and connections")
         require(settingsButtons.first { $0.title == "下载更新" }?.isEnabled == false, "download remains disabled before checking")
+        let checkUpdate = settingsButtons.first { $0.title == "检查更新" }
+        let updateAction = settingsButtons.first { $0.title == "下载更新" }
+        checkUpdate?.performClick(nil)
+        require(checkUpdate?.isEnabled == false, "in-flight check is disabled")
+        checkUpdate?.performClick(nil)
+        let updateSettled = await wait { checkUpdate?.isEnabled == true }
+        require(updateSettled && updateRequests == [RadarUpdateCheck.endpoint, RadarUpdateCheck.latestPage],
+                "settings click checks both endpoints exactly once")
+        if savedAnchor {
+            require(label(settingsView, containing: "发现新版本 v0.16.2") &&
+                    updateAction?.title == "查看发布页" && updateAction?.isEnabled == true, "fallback offers a release page, not a download")
+        } else {
+            require(label(settingsView, containing: "已是最新正式版") && updateAction?.isEnabled == false,
+                    "fallback confirms current version and leaves download disabled")
+        }
+        print("PASS native settings button handles GitHub rate limiting")
         let horizontal = settingsButtons.first { $0.title == "横向胶囊" }
         require(horizontal?.state == .on, "previous horizontal preference retained")
         horizontal?.performClick(nil)

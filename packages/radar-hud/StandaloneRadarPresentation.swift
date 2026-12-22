@@ -14,9 +14,31 @@ enum RadarUpdateCheck {
     }
     struct Result {
         let message: String
-        let download: URL?
+        var download: URL? = nil
+        var releasePage: URL? = nil
     }
     static let endpoint = URL(string: "https://api.github.com/repos/pawsey0319/agent-radar/releases/latest")!
+    static let latestPage = URL(string: "https://github.com/pawsey0319/agent-radar/releases/latest")!
+    private static let releaseTagPrefix = "/pawsey0319/agent-radar/releases/tag/"
+
+    private final class NoRedirect: NSObject, URLSessionTaskDelegate {
+        func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
+                        newRequest request: URLRequest, completionHandler: @escaping @Sendable (URLRequest?) -> Void) {
+            completionHandler(nil)
+        }
+    }
+
+    static func request(_ request: URLRequest) async throws -> (Data, HTTPURLResponse) {
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.httpCookieStorage = nil
+        configuration.urlCredentialStorage = nil
+        configuration.timeoutIntervalForResource = 15
+        let session = URLSession(configuration: configuration, delegate: NoRedirect(), delegateQueue: nil)
+        defer { session.finishTasksAndInvalidate() }
+        let (data, response) = try await session.data(for: request)
+        guard let http = response as? HTTPURLResponse else { throw URLError(.badServerResponse) }
+        return (data, http)
+    }
 
     static func version(_ raw: String) -> [Int]? {
         let value = raw.hasPrefix("v") ? String(raw.dropFirst()) : raw
@@ -63,6 +85,39 @@ enum RadarUpdateCheck {
         if status == 404 { return Result(message: "暂无可用正式版本，或发布信息暂时无法访问。", download: nil) }
         guard status == 200 else { throw URLError(.badServerResponse) }
         return try evaluate(data: data, current: current, architecture: architecture)
+    }
+
+    @MainActor static func check(current: String, architecture: String,
+                                 send: @MainActor (URLRequest) async throws -> (Data, HTTPURLResponse) = request) async throws -> Result {
+        guard let installed = version(current) else { throw URLError(.cannotParseResponse) }
+        var api = URLRequest(url: endpoint, timeoutInterval: 15)
+        api.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
+        let (data, http) = try await send(api)
+        guard http.url == endpoint else { throw URLError(.badServerResponse) }
+        let limited = http.statusCode == 429 || (http.statusCode == 403 &&
+            (http.value(forHTTPHeaderField: "X-RateLimit-Remaining") == "0" || http.value(forHTTPHeaderField: "Retry-After") != nil))
+        guard limited else { return try response(data: data, status: http.statusCode, current: current, architecture: architecture) }
+
+        let unavailable = Result(message: "GitHub API 请求已达上限，发布页也未能确认版本。请稍后重试，或打开发布页查看。",
+                                 releasePage: latestPage)
+        do {
+            var page = URLRequest(url: latestPage, timeoutInterval: 15)
+            page.httpMethod = "HEAD"
+            let (_, redirect) = try await send(page)
+            guard redirect.url == latestPage, [301, 302, 303, 307, 308].contains(redirect.statusCode),
+                  let location = redirect.value(forHTTPHeaderField: "Location"),
+                  let target = URL(string: location, relativeTo: latestPage)?.absoluteURL,
+                  let parts = URLComponents(url: target, resolvingAgainstBaseURL: false), parts.scheme == "https",
+                  parts.host == "github.com", parts.user == nil, parts.password == nil, parts.port == nil,
+                  parts.query == nil, parts.fragment == nil, parts.percentEncodedPath.hasPrefix(releaseTagPrefix) else { return unavailable }
+            let tag = String(parts.percentEncodedPath.dropFirst(releaseTagPrefix.count))
+            guard tag.hasPrefix("v"), let latest = version(tag) else { return unavailable }
+            guard installed.lexicographicallyPrecedes(latest) else {
+                return Result(message: "当前版本 \(current)，已是最新正式版（由 GitHub 发布页确认）。")
+            }
+            return Result(message: "发现新版本 \(tag)（当前 \(current)）。GitHub API 暂时限流，请到发布页查看安装包。", releasePage: target)
+        } catch is CancellationError { throw CancellationError() }
+        catch { return unavailable }
     }
 }
 
@@ -1260,6 +1315,8 @@ final class StandaloneRadarPresentation: NSObject, NSTableViewDataSource, NSTabl
     private var updateDownloadButton: NSButton?
     private var updateDownloadURL: URL?
     private var updateTask: Task<Void, Never>?
+    private let updateVersion: String?
+    private let sendUpdateRequest: @MainActor (URLRequest) async throws -> (Data, HTTPURLResponse)
 
     private enum Pref {
         static let settings = "StandaloneRadar.preferences.v1"
@@ -1283,10 +1340,14 @@ final class StandaloneRadarPresentation: NSObject, NSTableViewDataSource, NSTabl
          shouldReduceMotion: @escaping () -> Bool = { NSWorkspace.shared.accessibilityDisplayShouldReduceMotion },
          pointerLocation: @escaping () -> NSPoint = { NSEvent.mouseLocation }, allowsFocusChanges: Bool = true,
          fullScreen: @escaping () -> Bool = { NSApp.currentSystemPresentationOptions.contains(.fullScreen) },
-         playSound: @escaping (String) -> Void = { NSSound(named: NSSound.Name($0))?.play() }) {
+         playSound: @escaping (String) -> Void = { NSSound(named: NSSound.Name($0))?.play() },
+         updateVersion: String? = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String,
+         sendUpdateRequest: @escaping @MainActor (URLRequest) async throws -> (Data, HTTPURLResponse) = RadarUpdateCheck.request) {
         self.defaults = defaults
         self.playSound = playSound
         self.fullScreen = fullScreen
+        self.updateVersion = updateVersion
+        self.sendUpdateRequest = sendUpdateRequest
         if let data = defaults.data(forKey: Pref.settings), let saved = try? JSONDecoder().decode(RadarPreferences.self, from: data) {
             preferences = saved
         } else {
@@ -1345,6 +1406,7 @@ final class StandaloneRadarPresentation: NSObject, NSTableViewDataSource, NSTabl
     }
 
     func stop() {
+        updateTask?.cancel()
         quietTimer?.invalidate(); quietTimer = nil
         snoozeTimer?.invalidate()
         snoozeTimer = nil
@@ -1617,7 +1679,7 @@ final class StandaloneRadarPresentation: NSObject, NSTableViewDataSource, NSTabl
             }
             let connection = NSButton(title: "连接管理…", target: self, action: #selector(openConnections))
             connection.frame = NSRect(x: 438, y: 274, width: 138, height: 32); root.addSubview(connection)
-            let current = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "未知"
+            let current = updateVersion ?? "未知"
             let status = NSTextField(wrappingLabelWithString: "当前版本 \(current)。检查更新时将连接 GitHub。")
             status.frame = NSRect(x: 28, y: 16, width: 360, height: 90)
             status.identifier = NSUserInterfaceItemIdentifier("update.status")
@@ -1637,20 +1699,16 @@ final class StandaloneRadarPresentation: NSObject, NSTableViewDataSource, NSTabl
     }
     @objc private func checkForUpdates() {
         guard updateTask == nil else { return }
-        guard let current = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String,
+        guard let current = updateVersion,
               RadarUpdateCheck.version(current) != nil else {
             updateStatus?.stringValue = "无法读取当前版本，暂时不能检查更新。"
             return
         }
-        updateDownloadURL = nil; updateDownloadButton?.isEnabled = false
+        updateDownloadURL = nil; updateDownloadButton?.isEnabled = false; updateDownloadButton?.title = "下载更新"
         updateButton?.isEnabled = false; updateStatus?.stringValue = "正在检查更新…"
-        updateTask = Task { @MainActor [weak self] in
+        updateTask = Task { @MainActor [weak self, sendUpdateRequest] in
             defer { self?.updateTask = nil; self?.updateButton?.isEnabled = true }
             do {
-                var request = URLRequest(url: RadarUpdateCheck.endpoint, timeoutInterval: 15)
-                request.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
-                let (data, response) = try await URLSession.shared.data(for: request)
-                guard let http = response as? HTTPURLResponse, http.url?.host == "api.github.com" else { throw URLError(.badServerResponse) }
                 #if arch(arm64)
                 let architecture = "arm64"
                 #elseif arch(x86_64)
@@ -1658,18 +1716,23 @@ final class StandaloneRadarPresentation: NSObject, NSTableViewDataSource, NSTabl
                 #else
                 let architecture = "unsupported"
                 #endif
-                let result = try RadarUpdateCheck.response(data: data, status: http.statusCode, current: current, architecture: architecture)
+                let result = try await RadarUpdateCheck.check(current: current, architecture: architecture, send: sendUpdateRequest)
+                try Task.checkCancellation()
+                let link = result.download ?? result.releasePage
                 self?.updateStatus?.stringValue = result.message
-                self?.updateDownloadURL = result.download
-                self?.updateDownloadButton?.isEnabled = result.download != nil
+                self?.updateDownloadURL = link
+                self?.updateDownloadButton?.title = result.releasePage != nil ? "查看发布页" : "下载更新"
+                self?.updateDownloadButton?.isEnabled = link != nil
+            } catch where Task.isCancelled {
+                return
             } catch {
-                self?.updateStatus?.stringValue = "检查失败，请确认网络连接后重试。"
+                self?.updateStatus?.stringValue = "暂时无法读取 GitHub 发布信息，请稍后重试。"
             }
         }
     }
     @objc private func downloadUpdate() {
         guard let url = updateDownloadURL else { return }
-        if !NSWorkspace.shared.open(url) { updateStatus?.stringValue = "无法打开下载链接，请检查默认浏览器。" }
+        if !NSWorkspace.shared.open(url) { updateStatus?.stringValue = "无法打开 GitHub 链接，请检查默认浏览器。" }
     }
     @objc private func openConnections() { onDiagnostics() }
     private func refreshSettingsControls() {

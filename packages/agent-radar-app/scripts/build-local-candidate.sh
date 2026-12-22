@@ -47,7 +47,7 @@ cp -R "$src/core/src/." "$res/radar-core/src/"
 # Bridge AppMain's existing absolute runtime/worker.js path to the real static sibling entry.
 cp "$src/app/assembly/entry.js" "$res/runtime/worker.js"
 /usr/bin/plutil -create xml1 "$contents/Info.plist"
-for pair in 'CFBundleIdentifier dev.agent-radar.standalone.local' 'CFBundleName Agent Radar - LOCAL UNSIGNED' 'CFBundleDisplayName Agent Radar - LOCAL UNSIGNED' 'CFBundleExecutable AgentRadar' 'CFBundlePackageType APPL' 'CFBundleVersion 161' 'CFBundleShortVersionString 0.16.1'; do
+for pair in 'CFBundleIdentifier dev.agent-radar.standalone.local' 'CFBundleName Agent Radar - LOCAL UNSIGNED' 'CFBundleDisplayName Agent Radar - LOCAL UNSIGNED' 'CFBundleExecutable AgentRadar' 'CFBundlePackageType APPL' 'CFBundleVersion 162' 'CFBundleShortVersionString 0.16.2'; do
   /usr/bin/plutil -insert "${pair%% *}" -string "${pair#* }" "$contents/Info.plist"
 done
 /usr/bin/plutil -insert LSUIElement -bool YES "$contents/Info.plist"

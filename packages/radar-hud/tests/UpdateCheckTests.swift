@@ -1,7 +1,7 @@
 import AppKit
 
 @main struct UpdateCheckTests {
-    static func main() throws {
+    static func main() async throws {
         func require(_ condition: @autoclosure () -> Bool, _ label: String) {
             guard condition() else { fputs("FAIL \(label)\n", stderr); exit(1) }
             print("PASS \(label)")
@@ -37,5 +37,63 @@ import AppKit
             _ = try RadarUpdateCheck.evaluate(data: data("v1.0-beta"), current: "0.16.0", architecture: "arm64")
             require(false, "malformed release rejected")
         } catch { print("PASS malformed release rejected") }
+
+        func fallback(_ location: String?, current: String = "0.16.0", status: Int = 403) async throws -> RadarUpdateCheck.Result {
+            var paths: [URL] = []
+            let result = try await RadarUpdateCheck.check(current: current, architecture: "arm64") { request in
+                let url = request.url!
+                paths.append(url)
+                if url == RadarUpdateCheck.endpoint {
+                    return (Data(), HTTPURLResponse(url: url, statusCode: status, httpVersion: nil,
+                                                    headerFields: ["X-RateLimit-Remaining": "0"])!)
+                }
+                require(request.httpMethod == "HEAD", "fallback requests only release headers")
+                return (Data(), HTTPURLResponse(url: url, statusCode: location == nil ? 404 : 302, httpVersion: nil,
+                                                headerFields: location.map { ["Location": $0] })!)
+            }
+            require(paths == [RadarUpdateCheck.endpoint, RadarUpdateCheck.latestPage], "exactly one request per endpoint")
+            return result
+        }
+        let tagPath = "/pawsey0319/agent-radar/releases/tag/v0.16.1"
+        let limited = try await fallback(tagPath)
+        require(limited.releasePage?.absoluteString == "https://github.com\(tagPath)" && limited.download == nil,
+                "403 fallback identifies newer version without claiming a compatible asset")
+        let current = try await fallback("https://github.com\(tagPath)", current: "0.16.1", status: 429)
+        require(current.releasePage == nil && current.message.contains("已是最新正式版"), "429 fallback confirms current version")
+        for location in ["https://example.com\(tagPath)", "https://github.com/other/agent-radar/releases/tag/v9.0.0",
+                         "https://github.com\(tagPath)?extra=1", "\(tagPath)-beta", "\(tagPath)/extra", "%2f\(tagPath)", nil] {
+            let result = try await fallback(location)
+            require(result.releasePage == RadarUpdateCheck.latestPage && result.download == nil && !result.message.contains("发现新版本"),
+                    "untrusted redirect or missing release does not confirm a version")
+        }
+        let api = try await RadarUpdateCheck.check(current: "0.16.0", architecture: "arm64") { request in
+            require(request.url == RadarUpdateCheck.endpoint, "no fallback for successful API")
+            return (try data("v0.17.0", [valid]), HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!)
+        }
+        require(api.releasePage == nil && api.download?.absoluteString == url, "normal API still offers validated downloads")
+        do {
+            _ = try await RadarUpdateCheck.check(current: "0.16.0", architecture: "arm64") { request in
+                require(request.url == RadarUpdateCheck.endpoint, "unrelated 403 must not fall back")
+                return (Data(), HTTPURLResponse(url: request.url!, statusCode: 403, httpVersion: nil, headerFields: nil)!)
+            }
+            require(false, "non-rate-limit 403 must remain an error")
+        } catch { print("PASS unrelated 403 remains an error") }
+        if CommandLine.arguments.contains("--live") {
+            let live = try await RadarUpdateCheck.check(current: "0.16.0", architecture: "arm64")
+            require(live.message.contains("发现新版本"), "production network path verifies a published version")
+            print("LIVE \(live.message)")
+        }
+        if CommandLine.arguments.contains("--live-fallback") {
+            let live = try await RadarUpdateCheck.check(current: "0.16.0", architecture: "arm64") { request in
+                if request.url == RadarUpdateCheck.endpoint {
+                    return (Data(), HTTPURLResponse(url: RadarUpdateCheck.endpoint, statusCode: 403, httpVersion: nil,
+                                                    headerFields: ["X-RateLimit-Remaining": "0"])!)
+                }
+                return try await RadarUpdateCheck.request(request)
+            }
+            require(live.message.contains("发现新版本") && live.releasePage != RadarUpdateCheck.latestPage &&
+                    live.releasePage != nil && live.download == nil, "injected 403 falls back to the real GitHub release redirect")
+            print("LIVE FALLBACK \(live.message)")
+        }
     }
 }
